@@ -173,6 +173,23 @@ input_size = 实际 RTSP 分辨率
 output_format = RGB
 output_size = 640x640
 
+当前实测结果
+输入：RTSP H264 → MPP NV12 1280x720
+RGA 输出：RGB 640x640
+运行时长：20 秒
+frames=579
+rga_frames=579
+avg_fps=28.93
+rga_avg_fps=28.93
+rga_avg_ms=7.62
+err=0
+rga_err=0
+
+说明
+当前 RGA 验证使用 MPP 帧的虚拟地址作为输入，已经证明 RGA 能完成 NV12 → RGB 640x640。
+这一步是功能验证路径，不是最终零拷贝路径。
+后续如果要进一步优化，需要把 MPP buffer fd / dma-buf 交给 RGA，减少 CPU 映射和缓存一致性风险。
+
 阶段 2 验收标准
 1. RGA 平均耗时稳定。
 2. RGA 不持续报 invalid argument、bad address、unsupported format。
@@ -229,6 +246,13 @@ P95 延迟
 是否 RTSP 重连异常
 
 当前下一步
-先写 /home/linaro/mpp/rtsp_mpp_decode_test.cpp。
-第一版只验证 RTSP + MPP 解码，不接 RGA/RKNN。
-需要用户提供一个可访问的 RTSP 地址，并确认摄像头编码是 H264 还是 H265。
+进入阶段 3：接 RKNN 单模型推理。
+当前已经完成：
+RTSP H264 → MPP NV12 1280x720 → RGA RGB 640x640
+
+下一步需要准备：
+1. RKNN 模型文件路径。
+2. 模型输入 layout：NHWC / NCHW。
+3. 模型输入颜色：RGB / BGR。
+4. 模型输入 dtype：uint8 / float。
+5. 是否需要 letterbox 和归一化。

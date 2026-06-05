@@ -8,6 +8,10 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
+
+#include <rga/im2d.h>
+#include <rga/rga.h>
 
 extern "C" {
 #include "rk_mpi.h"
@@ -19,6 +23,17 @@ extern "C" {
 namespace {
 
 std::atomic<bool> g_running{true};
+
+struct RgaStats {
+    uint64_t frames = 0;
+    uint64_t errors = 0;
+    double total_ms = 0.0;
+    int output_width = 640;
+    int output_height = 640;
+    std::vector<uint8_t> rgb;
+
+    RgaStats() : rgb(static_cast<size_t>(output_width) * output_height * 3) {}
+};
 
 struct DecodeStats {
     uint64_t frames = 0;
@@ -33,6 +48,7 @@ struct DecodeStats {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_log = start;
     uint64_t last_frames = 0;
+    uint64_t last_rga_frames = 0;
 };
 
 void on_signal(int) {
@@ -57,7 +73,50 @@ double elapsed_sec(std::chrono::steady_clock::time_point from,
     return std::chrono::duration<double>(to - from).count();
 }
 
-void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, bool final_drain = false) {
+bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
+    if (mpp_frame_get_fmt(frame) != MPP_FMT_YUV420SP)
+        return false;
+
+    MppBuffer buffer = mpp_frame_get_buffer(frame);
+    if (!buffer)
+        return false;
+
+    void *src_ptr = mpp_buffer_get_ptr(buffer);
+    if (!src_ptr)
+        return false;
+
+    int width = static_cast<int>(mpp_frame_get_width(frame));
+    int height = static_cast<int>(mpp_frame_get_height(frame));
+    int hor_stride = static_cast<int>(mpp_frame_get_hor_stride(frame));
+    int ver_stride = static_cast<int>(mpp_frame_get_ver_stride(frame));
+
+    if (width <= 0 || height <= 0 || hor_stride <= 0 || ver_stride <= 0)
+        return false;
+
+    rga_buffer_t src = wrapbuffer_virtualaddr(src_ptr, width, height,
+                                              RK_FORMAT_YCbCr_420_SP,
+                                              hor_stride, ver_stride);
+    rga_buffer_t dst = wrapbuffer_virtualaddr(rga_stats.rgb.data(),
+                                              rga_stats.output_width,
+                                              rga_stats.output_height,
+                                              RK_FORMAT_RGB_888);
+
+    auto begin = std::chrono::steady_clock::now();
+    IM_STATUS status = imresize(src, dst);
+    auto end = std::chrono::steady_clock::now();
+
+    if (status != IM_STATUS_SUCCESS) {
+        rga_stats.errors++;
+        std::cerr << "[rga_error] " << imStrError(status) << std::endl;
+        return false;
+    }
+
+    rga_stats.frames++;
+    rga_stats.total_ms += std::chrono::duration<double, std::milli>(end - begin).count();
+    return true;
+}
+
+void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_stats, bool final_drain = false) {
     int idle_rounds = 0;
 
     while (g_running || final_drain) {
@@ -105,6 +164,7 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, bool final_drain 
                 stats.hor_stride = mpp_frame_get_hor_stride(frame);
                 stats.ver_stride = mpp_frame_get_ver_stride(frame);
                 stats.fmt = static_cast<uint32_t>(mpp_frame_get_fmt(frame));
+                run_rga_on_frame(frame, rga_stats);
             }
         }
 
@@ -115,6 +175,8 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, bool final_drain 
         if (log_delta >= 2.0) {
             double total = elapsed_sec(stats.start, now);
             double fps = static_cast<double>(stats.frames - stats.last_frames) / log_delta;
+            double rga_fps = static_cast<double>(rga_stats.frames - stats.last_rga_frames) / log_delta;
+            double rga_avg_ms = rga_stats.frames > 0 ? rga_stats.total_ms / static_cast<double>(rga_stats.frames) : 0.0;
             std::cout << "[decode] time=" << total
                       << "s fps=" << fps
                       << " packets=" << stats.packets
@@ -122,11 +184,16 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, bool final_drain 
                       << " size=" << stats.width << "x" << stats.height
                       << " stride=" << stats.hor_stride << "x" << stats.ver_stride
                       << " fmt=" << format_name(stats.fmt)
+                      << " rga_fps=" << rga_fps
+                      << " rga_avg_ms=" << rga_avg_ms
+                      << " rga_out=" << rga_stats.output_width << "x" << rga_stats.output_height << " RGB"
                       << " err=" << stats.errors
                       << " discard=" << stats.discard
+                      << " rga_err=" << rga_stats.errors
                       << std::endl;
             stats.last_log = now;
             stats.last_frames = stats.frames;
+            stats.last_rga_frames = rga_stats.frames;
         }
 
         if (!final_drain)
@@ -134,7 +201,7 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, bool final_drain 
     }
 }
 
-bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats &stats) {
+bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_stats) {
     GstBuffer *buffer = gst_sample_get_buffer(sample);
     if (!buffer)
         return false;
@@ -164,7 +231,7 @@ bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats 
             stats.packets++;
             break;
         }
-        drain_frames(ctx, mpi, stats);
+        drain_frames(ctx, mpi, stats, rga_stats);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
@@ -174,7 +241,7 @@ bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats 
     if (!ok)
         stats.errors++;
 
-    drain_frames(ctx, mpi, stats);
+    drain_frames(ctx, mpi, stats, rga_stats);
     return ok;
 }
 
@@ -241,6 +308,7 @@ int main(int argc, char **argv) {
     gst_element_set_state(pipeline, GST_STATE_PLAYING);
 
     DecodeStats stats;
+    RgaStats rga_stats;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(run_seconds);
 
     std::cout << "[start] url=" << url << " codec=H264 run_seconds=" << run_seconds << std::endl;
@@ -273,15 +341,17 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        send_sample_to_mpp(sample, ctx, mpi, stats);
+        send_sample_to_mpp(sample, ctx, mpi, stats, rga_stats);
         gst_sample_unref(sample);
     }
 
-    drain_frames(ctx, mpi, stats, true);
+    drain_frames(ctx, mpi, stats, rga_stats, true);
 
     auto end = std::chrono::steady_clock::now();
     double total = elapsed_sec(stats.start, end);
     double avg_fps = total > 0 ? static_cast<double>(stats.frames) / total : 0.0;
+    double rga_avg_fps = total > 0 ? static_cast<double>(rga_stats.frames) / total : 0.0;
+    double rga_avg_ms = rga_stats.frames > 0 ? rga_stats.total_ms / static_cast<double>(rga_stats.frames) : 0.0;
 
     std::cout << "[result] run=" << total
               << "s packets=" << stats.packets
@@ -290,8 +360,13 @@ int main(int argc, char **argv) {
               << " size=" << stats.width << "x" << stats.height
               << " stride=" << stats.hor_stride << "x" << stats.ver_stride
               << " fmt=" << format_name(stats.fmt)
+              << " rga_frames=" << rga_stats.frames
+              << " rga_avg_fps=" << rga_avg_fps
+              << " rga_avg_ms=" << rga_avg_ms
+              << " rga_out=" << rga_stats.output_width << "x" << rga_stats.output_height << " RGB"
               << " err=" << stats.errors
               << " discard=" << stats.discard
+              << " rga_err=" << rga_stats.errors
               << std::endl;
 
     std::cout << "[cleanup] stop pipeline" << std::endl;
