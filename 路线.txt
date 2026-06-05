@@ -1,0 +1,234 @@
+MPP 视频流开发路线
+
+目标
+先把视频流链路压到可控、可验证的硬件路径上，为后续 RGA 预处理和 RKNN 推理做铺垫。
+
+最终链路
+RTSP
+  ↓
+H264/H265 depay + parse
+  ↓
+MPP 硬件解码
+  ↓
+NV12 帧
+  ↓
+RGA
+  - NV12 → RGB
+  - resize 到 640x640
+  - 可选 letterbox
+  ↓
+RKNN
+  ↓
+输出检测框 / fps / 耗时
+
+当前实测环境结论
+系统：Linux linaro-alip 5.10.160 aarch64
+MPP 内核节点：已存在 /dev/mpp_service
+RGA 内核节点：已存在 /dev/rga
+DRM 节点：已存在 /dev/dri/card0、/dev/dri/card1、/dev/dri/renderD128、/dev/dri/renderD129
+MPP 用户态库：pkg-config 可识别 rockchip_mpp 1.3.8
+官方测试工具：已存在 /usr/bin/mpi_dec_test、/usr/bin/mpp_info_test
+GStreamer：已存在 /usr/bin/gst-launch-1.0
+GStreamer RTSP 必要插件：rtspsrc、rtph264depay、rtph265depay、h264parse、h265parse、appsink 均可识别
+V4L2 摄像头/ISP 节点：存在 /dev/video0 ~ /dev/video9，当前主要是 rkisp 采集链路，不等同于 RTSP 解码链路
+
+初步判断
+开发板具备 Rockchip MPP 硬件编解码基础条件。
+现在缺的不是“有没有 MPP”，而是要把 RTSP 码流拆包后稳定喂给 MPP，并证明输出帧是 NV12，且帧率稳定。
+
+为什么第一步只做 RTSP + MPP 解码
+当前阶段不要接 RGA，不要接 RKNN。
+原因很明确：
+1. RTSP 拉流、RTP depay、H264/H265 parse、MPP 解码这几段任何一段不稳，后面接 RGA/RKNN 都会误判瓶颈。
+2. MPP 官方测试程序验证的是“压缩文件 → YUV 帧”，不是完整 RTSP 输入。
+3. RTSP 输入需要先拆 RTP 包，再把标准 H264/H265 byte-stream 或 packet 喂给 MPP。
+4. 第一阶段只输出 decode_fps、分辨率、格式、掉帧和错误状态。
+
+第一步：RTSP 的 MPP 解码
+
+目标
+证明 RTSP 输入可以通过 MPP 硬件解码稳定输出 NV12 帧。
+
+输入
+RTSP 地址：rtsp://admin:admin@192.168.1.14/live/chn=0
+编码类型：H264
+实际视频分辨率：1280x720
+实际输出格式：NV12 / MPP_FMT_YUV420SP
+实测帧率：20 秒测试中稳定约 30fps，平均 29.28fps
+实测结果：packets=628 frames=587 err=0 discard=0
+
+推荐实现结构
+RTSP Reader
+  - 负责连接 RTSP
+  - 负责重连
+  - 输出压缩视频包
+
+RTP Depay / Parser
+  - H264：rtph264depay + h264parse
+  - H265：rtph265depay + h265parse
+  - 输出 Annex-B / byte-stream 风格码流，或者可被 MPP 正确识别的压缩包
+
+MPP Decoder
+  - 输入压缩包
+  - 输出 MppFrame
+  - 处理 info_change
+  - 绑定外部/内部 buffer group
+  - 确认帧格式、宽高、stride、eos、errinfo、discard
+
+Metrics
+  - decode_frame_count
+  - decode_fps
+  - width / height
+  - hor_stride / ver_stride
+  - frame_format
+  - err_frame_count
+  - discard_frame_count
+  - reconnect_count
+  - running_time_sec
+
+第一阶段验收标准
+1. RTSP 连续解码 5 分钟不中断。
+2. decode_fps 接近摄像头实际帧率，25fps/30fps 不能长期掉到个位数。
+3. 输出格式优先确认为 NV12 或 MPP 内部可直接交给 RGA 的 YUV420SP 形态。
+4. errinfo 和 discard 不持续增长。
+5. 内存占用不持续增长。
+6. CPU 占用不能接近纯软解状态。
+7. 断流后能明确报错，后续再加重连，不在第一版里混入复杂状态机。
+
+建议第一版测试程序
+文件：/home/linaro/mpp/rtsp_mpp_decode_test.cpp
+二进制：/home/linaro/mpp/rtsp_mpp_decode_test
+
+运行命令：
+/home/linaro/mpp/rtsp_mpp_decode_test 'rtsp://admin:admin@192.168.1.14/live/chn=0' 20
+
+第一版只做这件事：
+RTSP → depay/parse → MPP → 统计帧信息
+
+不要做：
+- 不做 RGA
+- 不做 RKNN
+- 不做显示
+- 不做保存完整视频
+- 不做复杂业务封装
+
+建议输出日志格式
+每 2 秒输出一次：
+[decode] time=10.0s fps=29.8 frames=298 size=1280x720 stride=1280x736 fmt=NV12 err=0 discard=0
+
+程序退出时输出：
+[result] run=300s frames=8940 avg_fps=29.8 err=0 discard=0 reconnect=0
+
+验证命令
+先确认板子基础能力：
+ls -l /dev/mpp_service /dev/rga /dev/dri /dev/video*
+pkg-config --modversion rockchip_mpp
+pkg-config --cflags --libs rockchip_mpp
+gst-inspect-1.0 rtspsrc
+gst-inspect-1.0 rtph264depay
+gst-inspect-1.0 rtph265depay
+gst-inspect-1.0 h264parse
+gst-inspect-1.0 h265parse
+gst-inspect-1.0 appsink
+
+如果要先用官方工具验证裸码流：
+1. 从 RTSP 抽一段 H264/H265 裸流。
+2. 用 mpi_dec_test 解码裸流。
+3. 如果裸流能解，说明 MPP 解码器本身可用。
+4. 如果裸流不能解，先排查码流格式、编码类型、SPS/PPS/VPS 是否完整。
+
+裸流验证意义
+官方 mpi_dec_test 不能直接吃 RTSP 地址。
+它适合验证：
+压缩码流文件
+  ↓
+MPP 解码
+  ↓
+YUV 输出
+
+RTSP 程序要验证的是：
+网络输入
+  ↓
+RTP 拆包
+  ↓
+码流整理
+  ↓
+MPP 解码
+  ↓
+NV12 帧
+
+阶段 2：接 RGA 做 NV12 → RGB + resize
+
+目标
+证明 RGA 能把 MPP 输出的 NV12 帧转换成模型输入尺寸。
+
+链路
+RTSP → MPP → NV12 → RGA → RGB 640x640
+
+输出指标
+rga_fps
+rga_cost_ms
+input_format = NV12
+input_size = 实际 RTSP 分辨率
+output_format = RGB
+output_size = 640x640
+
+阶段 2 验收标准
+1. RGA 平均耗时稳定。
+2. RGA 不持续报 invalid argument、bad address、unsupported format。
+3. 输出 RGB 尺寸稳定为 640x640。
+4. 总链路仍能接近 RTSP 源帧率。
+
+阶段 3：接 RKNN 单模型推理
+
+目标
+验证 RGB 640x640 能直接送 RKNN。
+
+需要确认模型输入
+layout：NHWC / NCHW
+color：RGB / BGR
+dtype：uint8 / float
+normalize：是否需要归一化
+letterbox：是否必须
+
+建议优先路径
+MPP NV12
+  ↓
+RGA RGB 640x640
+  ↓
+RKNN uint8 RGB NHWC
+
+输出指标
+rknn_fps
+preprocess_cost_ms
+infer_cost_ms
+postprocess_cost_ms
+total_cost_ms
+
+阶段 4：端到端压测
+
+目标
+完整链路稳定性。
+
+链路
+RTSP → MPP → RGA → RKNN
+
+压测时长
+先 5 分钟
+再 30 分钟
+最后 1 小时
+
+观察指标
+平均 fps
+P95 延迟
+是否掉帧
+是否内存增长
+是否 RGA 失败
+是否 MPP buffer 堆积
+是否 RKNN 推理阻塞
+是否 RTSP 重连异常
+
+当前下一步
+先写 /home/linaro/mpp/rtsp_mpp_decode_test.cpp。
+第一版只验证 RTSP + MPP 解码，不接 RGA/RKNN。
+需要用户提供一个可访问的 RTSP 地址，并确认摄像头编码是 H264 还是 H265。
