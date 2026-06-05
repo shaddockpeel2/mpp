@@ -5,6 +5,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -12,6 +13,7 @@
 
 #include <rga/im2d.h>
 #include <rga/rga.h>
+#include "rknn_api.h"
 
 extern "C" {
 #include "rk_mpi.h"
@@ -23,6 +25,22 @@ extern "C" {
 namespace {
 
 std::atomic<bool> g_running{true};
+const char *kDefaultModelPath = "/home/linaro/mpp/models/work_clothes/best_rk3568.rknn";
+const char *kClassLabels[] = {"work_clothes", "casual_clothes"};
+
+struct RknnStats {
+    uint64_t frames = 0;
+    uint64_t errors = 0;
+    double total_ms = 0.0;
+};
+
+struct RknnRuntime {
+    rknn_context ctx = 0;
+    rknn_input_output_num io_num{};
+    rknn_tensor_attr input_attr{};
+    std::vector<rknn_tensor_attr> output_attrs;
+    bool ready = false;
+};
 
 struct RgaStats {
     uint64_t frames = 0;
@@ -73,6 +91,121 @@ double elapsed_sec(std::chrono::steady_clock::time_point from,
     return std::chrono::duration<double>(to - from).count();
 }
 
+std::vector<uint8_t> read_binary_file(const std::string &path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file)
+        return {};
+
+    std::streamsize size = file.tellg();
+    if (size <= 0)
+        return {};
+
+    std::vector<uint8_t> data(static_cast<size_t>(size));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(reinterpret_cast<char *>(data.data()), size))
+        return {};
+
+    return data;
+}
+
+bool init_rknn(const std::string &model_path, RknnRuntime &runtime) {
+    std::vector<uint8_t> model = read_binary_file(model_path);
+    if (model.empty()) {
+        std::cerr << "[rknn_error] read model failed: " << model_path << std::endl;
+        return false;
+    }
+
+    int ret = rknn_init(&runtime.ctx, model.data(), static_cast<uint32_t>(model.size()), 0, nullptr);
+    if (ret != RKNN_SUCC) {
+        std::cerr << "[rknn_error] rknn_init failed ret=" << ret << std::endl;
+        return false;
+    }
+
+    ret = rknn_query(runtime.ctx, RKNN_QUERY_IN_OUT_NUM, &runtime.io_num, sizeof(runtime.io_num));
+    if (ret != RKNN_SUCC) {
+        std::cerr << "[rknn_error] query io num failed ret=" << ret << std::endl;
+        rknn_destroy(runtime.ctx);
+        runtime.ctx = 0;
+        return false;
+    }
+
+    runtime.input_attr.index = 0;
+    ret = rknn_query(runtime.ctx, RKNN_QUERY_INPUT_ATTR, &runtime.input_attr, sizeof(runtime.input_attr));
+    if (ret != RKNN_SUCC) {
+        std::cerr << "[rknn_error] query input attr failed ret=" << ret << std::endl;
+        rknn_destroy(runtime.ctx);
+        runtime.ctx = 0;
+        return false;
+    }
+
+    runtime.output_attrs.resize(runtime.io_num.n_output);
+    for (uint32_t i = 0; i < runtime.io_num.n_output; ++i) {
+        runtime.output_attrs[i].index = i;
+        ret = rknn_query(runtime.ctx, RKNN_QUERY_OUTPUT_ATTR, &runtime.output_attrs[i], sizeof(rknn_tensor_attr));
+        if (ret != RKNN_SUCC) {
+            std::cerr << "[rknn_error] query output attr failed index=" << i << " ret=" << ret << std::endl;
+            rknn_destroy(runtime.ctx);
+            runtime.ctx = 0;
+            return false;
+        }
+    }
+
+    std::cout << "[rknn] model=" << model_path
+              << " classes=0:" << kClassLabels[0] << ",1:" << kClassLabels[1]
+              << " inputs=" << runtime.io_num.n_input
+              << " outputs=" << runtime.io_num.n_output
+              << " input_name=" << runtime.input_attr.name
+              << " input_fmt=" << get_format_string(runtime.input_attr.fmt)
+              << " input_type=" << get_type_string(runtime.input_attr.type)
+              << " input_dims=";
+    for (uint32_t i = 0; i < runtime.input_attr.n_dims; ++i)
+        std::cout << (i ? "x" : "") << runtime.input_attr.dims[i];
+    std::cout << std::endl;
+
+    runtime.ready = true;
+    return true;
+}
+
+bool run_rknn_on_rgb(RknnRuntime &runtime, RgaStats &rga_stats, RknnStats &rknn_stats) {
+    if (!runtime.ready)
+        return false;
+
+    rknn_input input{};
+    input.index = 0;
+    input.buf = rga_stats.rgb.data();
+    input.size = static_cast<uint32_t>(rga_stats.rgb.size());
+    input.pass_through = 0;
+    input.type = runtime.input_attr.type;
+    input.fmt = RKNN_TENSOR_NHWC;
+
+    auto begin = std::chrono::steady_clock::now();
+    int ret = rknn_inputs_set(runtime.ctx, 1, &input);
+    if (ret == RKNN_SUCC)
+        ret = rknn_run(runtime.ctx, nullptr);
+
+    std::vector<rknn_output> outputs(runtime.io_num.n_output);
+    if (ret == RKNN_SUCC) {
+        for (uint32_t i = 0; i < runtime.io_num.n_output; ++i) {
+            outputs[i].index = i;
+            outputs[i].want_float = 1;
+            outputs[i].is_prealloc = 0;
+        }
+        ret = rknn_outputs_get(runtime.ctx, runtime.io_num.n_output, outputs.data(), nullptr);
+    }
+    auto end = std::chrono::steady_clock::now();
+
+    if (ret != RKNN_SUCC) {
+        rknn_stats.errors++;
+        std::cerr << "[rknn_error] run failed ret=" << ret << std::endl;
+        return false;
+    }
+
+    rknn_outputs_release(runtime.ctx, runtime.io_num.n_output, outputs.data());
+    rknn_stats.frames++;
+    rknn_stats.total_ms += std::chrono::duration<double, std::milli>(end - begin).count();
+    return true;
+}
+
 bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
     if (mpp_frame_get_fmt(frame) != MPP_FMT_YUV420SP)
         return false;
@@ -116,7 +249,7 @@ bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
     return true;
 }
 
-void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_stats, bool final_drain = false) {
+void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_stats, RknnRuntime &rknn_runtime, RknnStats &rknn_stats, bool final_drain = false) {
     int idle_rounds = 0;
 
     while (g_running || final_drain) {
@@ -164,7 +297,8 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_sta
                 stats.hor_stride = mpp_frame_get_hor_stride(frame);
                 stats.ver_stride = mpp_frame_get_ver_stride(frame);
                 stats.fmt = static_cast<uint32_t>(mpp_frame_get_fmt(frame));
-                run_rga_on_frame(frame, rga_stats);
+                if (run_rga_on_frame(frame, rga_stats))
+                    run_rknn_on_rgb(rknn_runtime, rga_stats, rknn_stats);
             }
         }
 
@@ -177,6 +311,7 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_sta
             double fps = static_cast<double>(stats.frames - stats.last_frames) / log_delta;
             double rga_fps = static_cast<double>(rga_stats.frames - stats.last_rga_frames) / log_delta;
             double rga_avg_ms = rga_stats.frames > 0 ? rga_stats.total_ms / static_cast<double>(rga_stats.frames) : 0.0;
+            double rknn_avg_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
             std::cout << "[decode] time=" << total
                       << "s fps=" << fps
                       << " packets=" << stats.packets
@@ -187,9 +322,12 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_sta
                       << " rga_fps=" << rga_fps
                       << " rga_avg_ms=" << rga_avg_ms
                       << " rga_out=" << rga_stats.output_width << "x" << rga_stats.output_height << " RGB"
+                      << " rknn_frames=" << rknn_stats.frames
+                      << " rknn_avg_ms=" << rknn_avg_ms
                       << " err=" << stats.errors
                       << " discard=" << stats.discard
                       << " rga_err=" << rga_stats.errors
+                      << " rknn_err=" << rknn_stats.errors
                       << std::endl;
             stats.last_log = now;
             stats.last_frames = stats.frames;
@@ -201,7 +339,7 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_sta
     }
 }
 
-bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_stats) {
+bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_stats, RknnRuntime &rknn_runtime, RknnStats &rknn_stats) {
     GstBuffer *buffer = gst_sample_get_buffer(sample);
     if (!buffer)
         return false;
@@ -231,7 +369,7 @@ bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats 
             stats.packets++;
             break;
         }
-        drain_frames(ctx, mpi, stats, rga_stats);
+        drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
@@ -241,7 +379,7 @@ bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats 
     if (!ok)
         stats.errors++;
 
-    drain_frames(ctx, mpi, stats, rga_stats);
+    drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats);
     return ok;
 }
 
@@ -263,11 +401,14 @@ int main(int argc, char **argv) {
 
     std::string url = "rtsp://admin:admin@192.168.1.14/live/chn=0";
     int run_seconds = 20;
+    std::string model_path = kDefaultModelPath;
 
     if (argc > 1)
         url = argv[1];
     if (argc > 2)
         run_seconds = std::atoi(argv[2]);
+    if (argc > 3)
+        model_path = argv[3];
 
     gst_init(&argc, &argv);
 
@@ -309,9 +450,18 @@ int main(int argc, char **argv) {
 
     DecodeStats stats;
     RgaStats rga_stats;
+    RknnRuntime rknn_runtime;
+    RknnStats rknn_stats;
+    if (!init_rknn(model_path, rknn_runtime)) {
+        gst_object_unref(sink);
+        gst_object_unref(pipeline);
+        mpp_destroy(ctx);
+        return 1;
+    }
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(run_seconds);
 
-    std::cout << "[start] url=" << url << " codec=H264 run_seconds=" << run_seconds << std::endl;
+    std::cout << "[start] url=" << url << " codec=H264 run_seconds=" << run_seconds
+              << " model=" << model_path << std::endl;
 
     while (g_running && std::chrono::steady_clock::now() < deadline) {
         GstSample *sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), GST_SECOND);
@@ -341,17 +491,19 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        send_sample_to_mpp(sample, ctx, mpi, stats, rga_stats);
+        send_sample_to_mpp(sample, ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats);
         gst_sample_unref(sample);
     }
 
-    drain_frames(ctx, mpi, stats, rga_stats, true);
+    drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, true);
 
     auto end = std::chrono::steady_clock::now();
     double total = elapsed_sec(stats.start, end);
     double avg_fps = total > 0 ? static_cast<double>(stats.frames) / total : 0.0;
     double rga_avg_fps = total > 0 ? static_cast<double>(rga_stats.frames) / total : 0.0;
     double rga_avg_ms = rga_stats.frames > 0 ? rga_stats.total_ms / static_cast<double>(rga_stats.frames) : 0.0;
+    double rknn_avg_fps = total > 0 ? static_cast<double>(rknn_stats.frames) / total : 0.0;
+    double rknn_avg_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
 
     std::cout << "[result] run=" << total
               << "s packets=" << stats.packets
@@ -364,9 +516,13 @@ int main(int argc, char **argv) {
               << " rga_avg_fps=" << rga_avg_fps
               << " rga_avg_ms=" << rga_avg_ms
               << " rga_out=" << rga_stats.output_width << "x" << rga_stats.output_height << " RGB"
+              << " rknn_frames=" << rknn_stats.frames
+              << " rknn_avg_fps=" << rknn_avg_fps
+              << " rknn_avg_ms=" << rknn_avg_ms
               << " err=" << stats.errors
               << " discard=" << stats.discard
               << " rga_err=" << rga_stats.errors
+              << " rknn_err=" << rknn_stats.errors
               << std::endl;
 
     std::cout << "[cleanup] stop pipeline" << std::endl;
@@ -378,6 +534,9 @@ int main(int argc, char **argv) {
     std::cout << "[cleanup] reset mpp" << std::endl;
     if (mpi)
         mpi->reset(ctx);
+    std::cout << "[cleanup] destroy rknn" << std::endl;
+    if (rknn_runtime.ctx)
+        rknn_destroy(rknn_runtime.ctx);
     std::cout << "[cleanup] destroy mpp" << std::endl;
     mpp_destroy(ctx);
     std::cout << "[cleanup] done" << std::endl;

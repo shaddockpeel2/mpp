@@ -201,19 +201,48 @@ rga_err=0
 目标
 验证 RGB 640x640 能直接送 RKNN。
 
-需要确认模型输入
-layout：NHWC / NCHW
-color：RGB / BGR
-dtype：uint8 / float
-normalize：是否需要归一化
-letterbox：是否必须
+当前模型
+文件：/home/linaro/mpp/models/work_clothes/best_rk3568.rknn
+类别：
+- 0 = work_clothes
+- 1 = casual_clothes
 
-建议优先路径
+模型入口实测
+layout：NHWC
+shape：1x640x640x3
+dtype：INT8
+输入名：images
+输出数量：9
+
+当前路径
 MPP NV12
   ↓
 RGA RGB 640x640
   ↓
-RKNN uint8 RGB NHWC
+RKNN INT8 RGB NHWC
+
+20 秒实测结果
+输入：RTSP H264 → MPP NV12 1280x720
+RGA 输出：RGB 640x640
+RKNN 输入：NHWC INT8 1x640x640x3
+packets=517
+frames=229
+avg_fps=11.41
+rga_frames=229
+rga_avg_fps=11.41
+rga_avg_ms=4.43
+rknn_frames=229
+rknn_avg_fps=11.41
+rknn_avg_ms=55.99
+rknn_err=0
+rga_err=0
+discard=0
+
+说明
+RKNN 已能完成初始化、输入设置、推理、输出获取和释放。
+之前的 NCHW float32 / 0~1 输入路径已经移除，当前直接使用 RGA 产出的 RGB 640x640 缓冲作为 RKNN 输入。
+本次运行未再出现 normalize/layout 输入警告。
+当前 `err` 有增长，主要出现在接入 RKNN 后端到端变慢时，需要下一阶段结合丢帧策略、异步队列或抽帧推理处理。
 
 输出指标
 rknn_fps
