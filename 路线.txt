@@ -186,9 +186,52 @@ err=0
 rga_err=0
 
 说明
-当前 RGA 验证使用 MPP 帧的虚拟地址作为输入，已经证明 RGA 能完成 NV12 → RGB 640x640。
-这一步是功能验证路径，不是最终零拷贝路径。
-后续如果要进一步优化，需要把 MPP buffer fd / dma-buf 交给 RGA，减少 CPU 映射和缓存一致性风险。
+当前程序已验证 RGA 直接写 RKNN 输入 dma-buf 的路径：
+MPP frame
+  ↓
+MppBuffer fd
+  ↓
+RGA wrapbuffer_fd 输入
+  ↓
+RKNN rknn_create_mem 创建 input io mem
+  ↓
+RGA wrapbuffer_fd 输出到 RKNN input fd
+  ↓
+RKNN rknn_set_io_mem 绑定输入
+  ↓
+RKNN 直接从 input io mem 推理
+
+关键验证结论：
+1. MPP buffer fd 可以拿到。
+2. RKNN runtime 当前库可用 `rknn_create_mem` / `rknn_set_io_mem`，但不导出 `rknn_create_mem2` / `rknn_mem_sync`。
+3. RGA 可以把 NV12 直接写入 RKNN 创建的 input fd。
+4. RKNN 可以直接从绑定的 input io mem 推理，不再走 `rknn_inputs_set`。
+5. 由于模型入口是 `NHWC INT8 1x640x640x3`，RGA 输出目标当前是 RGB888 fd。
+
+5 秒短测结果：
+rknn input_io_mem fd=17
+rknn input_io_mem size=1228800
+rga_fd_in=33
+rga_fd_out=45
+rga_fd_fail=4
+rga_bad_fd=4
+rga_virt_in=12
+rga_frames=45
+rga_avg_ms=2.77
+rknn_frames=45
+rknn_avg_ms=57.79
+rga_err=0
+rknn_err=0
+
+结论
+当前已经把 RGA 输出侧接到 RKNN input io mem，不再使用 CPU RGB 缓冲调用 `rknn_inputs_set`。
+这条路径已经实现了推理输入侧的 fd/io_mem 零拷贝：
+RTSP → MPP → MPP buffer fd → RGA → RKNN input fd/io_mem → RKNN
+
+仍需注意：
+1. 部分 MPP 输入 fd 会被 RGA 拒绝，程序会把失败 fd 加入黑名单并回退到 MPP 虚拟地址输入。
+2. RKNN runtime 库没有导出 cache sync API，因此当前依赖 RKNN 自建 input mem 与 RGA 写入后的运行时一致性表现。
+3. 屏幕显示仍会从 RKNN input mem 的虚拟地址读数据做展示；显示不是推理路径必要环节。
 
 阶段 2 验收标准
 1. RGA 平均耗时稳定。
