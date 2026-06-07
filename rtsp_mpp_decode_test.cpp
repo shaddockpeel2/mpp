@@ -2,7 +2,9 @@
 #include <gst/gst.h>
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -11,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -34,6 +37,24 @@ namespace {
 std::atomic<bool> g_running{true};
 const char *kDefaultModelPath = "/home/linaro/mpp/models/work_clothes/best_rk3568.rknn";
 const char *kClassLabels[] = {"work_clothes", "casual_clothes"};
+constexpr int kClassCount = static_cast<int>(sizeof(kClassLabels) / sizeof(kClassLabels[0]));
+constexpr int kMaxDetections = 128;
+constexpr float kBoxThreshold = 0.45f;
+constexpr float kNmsThreshold = 0.45f;
+
+struct DetectBox {
+    cv::Rect rect;
+    int cls_id = 0;
+    float score = 0.0f;
+};
+
+struct DetectResult {
+    std::vector<DetectBox> boxes;
+    double rknn_ms = 0.0;
+};
+
+std::mutex g_result_mutex;
+DetectResult g_latest_result;
 
 enum class RunMode {
     DecodeOnly,
@@ -66,6 +87,10 @@ struct RknnRuntime {
     rknn_tensor_attr input_mem_attr{};
     rknn_tensor_mem *input_mem = nullptr;
     std::vector<rknn_tensor_attr> output_attrs;
+    int model_width = 640;
+    int model_height = 640;
+    int model_channel = 3;
+    bool is_quant = false;
     bool ready = false;
     bool input_mem_ready = false;
 };
@@ -84,6 +109,12 @@ struct RgaStats {
     int output_width = 640;
     int output_height = 640;
     int rga_output_format = RK_FORMAT_RGB_888;
+    bool letterbox = false;
+    int letterbox_x = 0;
+    int letterbox_y = 0;
+    int letterbox_width = 640;
+    int letterbox_height = 640;
+    double letterbox_scale = 1.0;
     size_t rgb_size = 0;
     int output_fd = -1;
     uint8_t *rgb = nullptr;
@@ -171,6 +202,245 @@ double elapsed_sec(std::chrono::steady_clock::time_point from,
     return std::chrono::duration<double>(to - from).count();
 }
 
+float dequant_i8_to_f32(int8_t value, int32_t zp, float scale) {
+    return (static_cast<float>(value) - static_cast<float>(zp)) * scale;
+}
+
+int clamp_int(float value, int min_value, int max_value) {
+    if (value < static_cast<float>(min_value))
+        return min_value;
+    if (value > static_cast<float>(max_value))
+        return max_value;
+    return static_cast<int>(value);
+}
+
+float box_iou(const cv::Rect2f &a, const cv::Rect2f &b) {
+    float inter_x1 = std::max(a.x, b.x);
+    float inter_y1 = std::max(a.y, b.y);
+    float inter_x2 = std::min(a.x + a.width, b.x + b.width);
+    float inter_y2 = std::min(a.y + a.height, b.y + b.height);
+    float inter_w = std::max(0.0f, inter_x2 - inter_x1);
+    float inter_h = std::max(0.0f, inter_y2 - inter_y1);
+    float inter_area = inter_w * inter_h;
+    float union_area = a.area() + b.area() - inter_area;
+    return union_area <= 0.0f ? 0.0f : inter_area / union_area;
+}
+
+void compute_dfl(const float *tensor, int dfl_len, float *box) {
+    for (int b = 0; b < 4; ++b) {
+        float exp_sum = 0.0f;
+        float acc_sum = 0.0f;
+        std::vector<float> exp_values(dfl_len);
+        for (int i = 0; i < dfl_len; ++i) {
+            exp_values[i] = std::exp(tensor[i + b * dfl_len]);
+            exp_sum += exp_values[i];
+        }
+        if (exp_sum <= 0.0f) {
+            box[b] = 0.0f;
+            continue;
+        }
+        for (int i = 0; i < dfl_len; ++i)
+            acc_sum += exp_values[i] / exp_sum * static_cast<float>(i);
+        box[b] = acc_sum;
+    }
+}
+
+struct RawDetection {
+    cv::Rect2f box;
+    float score = 0.0f;
+    int cls_id = 0;
+};
+
+int tensor_dim(const rknn_tensor_attr &attr, uint32_t index, int fallback = 1) {
+    return index < attr.n_dims ? static_cast<int>(attr.dims[index]) : fallback;
+}
+
+void process_yolo_branch_i8(const int8_t *box_tensor,
+                            const rknn_tensor_attr &box_attr,
+                            const int8_t *score_tensor,
+                            const rknn_tensor_attr &score_attr,
+                            const int8_t *score_sum_tensor,
+                            const rknn_tensor_attr *score_sum_attr,
+                            int grid_h,
+                            int grid_w,
+                            int stride,
+                            int dfl_len,
+                            int class_count,
+                            std::vector<RawDetection> &detections) {
+    int grid_len = grid_h * grid_w;
+    for (int y = 0; y < grid_h; ++y) {
+        for (int x = 0; x < grid_w; ++x) {
+            int base = y * grid_w + x;
+            if (score_sum_tensor && score_sum_attr) {
+                float score_sum = dequant_i8_to_f32(score_sum_tensor[base], score_sum_attr->zp, score_sum_attr->scale);
+                if (score_sum < kBoxThreshold)
+                    continue;
+            }
+
+            int cls_id = -1;
+            float best_score = 0.0f;
+            for (int c = 0; c < class_count; ++c) {
+                float score = dequant_i8_to_f32(score_tensor[base + c * grid_len], score_attr.zp, score_attr.scale);
+                if (score > kBoxThreshold && score > best_score) {
+                    best_score = score;
+                    cls_id = c;
+                }
+            }
+            if (cls_id < 0)
+                continue;
+
+            std::vector<float> before_dfl(static_cast<size_t>(dfl_len) * 4);
+            for (int k = 0; k < dfl_len * 4; ++k)
+                before_dfl[k] = dequant_i8_to_f32(box_tensor[base + k * grid_len], box_attr.zp, box_attr.scale);
+
+            float box[4];
+            compute_dfl(before_dfl.data(), dfl_len, box);
+            float x1 = (-box[0] + static_cast<float>(x) + 0.5f) * stride;
+            float y1 = (-box[1] + static_cast<float>(y) + 0.5f) * stride;
+            float x2 = (box[2] + static_cast<float>(x) + 0.5f) * stride;
+            float y2 = (box[3] + static_cast<float>(y) + 0.5f) * stride;
+            if (x2 > x1 && y2 > y1)
+                detections.push_back({cv::Rect2f(x1, y1, x2 - x1, y2 - y1), best_score, cls_id});
+        }
+    }
+}
+
+void process_yolo_branch_fp32(const float *box_tensor,
+                              const float *score_tensor,
+                              const float *score_sum_tensor,
+                              int grid_h,
+                              int grid_w,
+                              int stride,
+                              int dfl_len,
+                              int class_count,
+                              std::vector<RawDetection> &detections) {
+    int grid_len = grid_h * grid_w;
+    for (int y = 0; y < grid_h; ++y) {
+        for (int x = 0; x < grid_w; ++x) {
+            int base = y * grid_w + x;
+            if (score_sum_tensor && score_sum_tensor[base] < kBoxThreshold)
+                continue;
+
+            int cls_id = -1;
+            float best_score = 0.0f;
+            for (int c = 0; c < class_count; ++c) {
+                float score = score_tensor[base + c * grid_len];
+                if (score > kBoxThreshold && score > best_score) {
+                    best_score = score;
+                    cls_id = c;
+                }
+            }
+            if (cls_id < 0)
+                continue;
+
+            std::vector<float> before_dfl(static_cast<size_t>(dfl_len) * 4);
+            for (int k = 0; k < dfl_len * 4; ++k)
+                before_dfl[k] = box_tensor[base + k * grid_len];
+
+            float box[4];
+            compute_dfl(before_dfl.data(), dfl_len, box);
+            float x1 = (-box[0] + static_cast<float>(x) + 0.5f) * stride;
+            float y1 = (-box[1] + static_cast<float>(y) + 0.5f) * stride;
+            float x2 = (box[2] + static_cast<float>(x) + 0.5f) * stride;
+            float y2 = (box[3] + static_cast<float>(y) + 0.5f) * stride;
+            if (x2 > x1 && y2 > y1)
+                detections.push_back({cv::Rect2f(x1, y1, x2 - x1, y2 - y1), best_score, cls_id});
+        }
+    }
+}
+
+std::vector<DetectBox> post_process_yolo11(const RknnRuntime &runtime,
+                                           const std::vector<rknn_output> &outputs,
+                                           const RgaStats &rga_stats,
+                                           int src_width,
+                                           int src_height) {
+    std::vector<DetectBox> result;
+    if (runtime.io_num.n_output == 0 || runtime.io_num.n_output % 3 != 0 || runtime.output_attrs.empty())
+        return result;
+
+    int output_per_branch = static_cast<int>(runtime.io_num.n_output / 3);
+    int dfl_len = tensor_dim(runtime.output_attrs[0], 1, 64) / 4;
+    if (dfl_len <= 0)
+        return result;
+
+    std::vector<RawDetection> detections;
+    detections.reserve(128);
+
+    for (int i = 0; i < 3; ++i) {
+        int box_idx = i * output_per_branch;
+        int score_idx = box_idx + 1;
+        int score_sum_idx = box_idx + 2;
+        if (box_idx >= static_cast<int>(outputs.size()) || score_idx >= static_cast<int>(outputs.size()))
+            continue;
+
+        const auto &box_attr = runtime.output_attrs[box_idx];
+        const auto &score_attr = runtime.output_attrs[score_idx];
+        int grid_h = tensor_dim(box_attr, 2, 1);
+        int grid_w = tensor_dim(box_attr, 3, 1);
+        int class_count = tensor_dim(score_attr, 1, kClassCount);
+        if (grid_h <= 0 || grid_w <= 0 || class_count <= 0)
+            continue;
+        int stride = runtime.model_height / grid_h;
+
+        const void *score_sum = nullptr;
+        const rknn_tensor_attr *score_sum_attr = nullptr;
+        if (output_per_branch == 3 && score_sum_idx < static_cast<int>(outputs.size())) {
+            score_sum = outputs[score_sum_idx].buf;
+            score_sum_attr = &runtime.output_attrs[score_sum_idx];
+        }
+
+        if (runtime.is_quant) {
+            process_yolo_branch_i8(static_cast<const int8_t *>(outputs[box_idx].buf), box_attr,
+                                   static_cast<const int8_t *>(outputs[score_idx].buf), score_attr,
+                                   static_cast<const int8_t *>(score_sum), score_sum_attr,
+                                   grid_h, grid_w, stride, dfl_len, class_count, detections);
+        } else {
+            process_yolo_branch_fp32(static_cast<const float *>(outputs[box_idx].buf),
+                                     static_cast<const float *>(outputs[score_idx].buf),
+                                     static_cast<const float *>(score_sum),
+                                     grid_h, grid_w, stride, dfl_len, class_count, detections);
+        }
+    }
+
+    std::sort(detections.begin(), detections.end(), [](const RawDetection &a, const RawDetection &b) {
+        return a.score > b.score;
+    });
+
+    std::vector<RawDetection> kept;
+    kept.reserve(std::min(static_cast<size_t>(kMaxDetections), detections.size()));
+    for (const auto &det : detections) {
+        bool suppressed = false;
+        for (const auto &chosen : kept) {
+            if (det.cls_id == chosen.cls_id && box_iou(det.box, chosen.box) > kNmsThreshold) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (!suppressed) {
+            kept.push_back(det);
+            if (kept.size() >= kMaxDetections)
+                break;
+        }
+    }
+
+    result.reserve(kept.size());
+    for (const auto &det : kept) {
+        float model_x1 = det.box.x;
+        float model_y1 = det.box.y;
+        float model_x2 = det.box.x + det.box.width;
+        float model_y2 = det.box.y + det.box.height;
+
+        int x1 = clamp_int((model_x1 - rga_stats.letterbox_x) / rga_stats.letterbox_scale, 0, src_width - 1);
+        int y1 = clamp_int((model_y1 - rga_stats.letterbox_y) / rga_stats.letterbox_scale, 0, src_height - 1);
+        int x2 = clamp_int((model_x2 - rga_stats.letterbox_x) / rga_stats.letterbox_scale, 0, src_width - 1);
+        int y2 = clamp_int((model_y2 - rga_stats.letterbox_y) / rga_stats.letterbox_scale, 0, src_height - 1);
+        if (x2 > x1 && y2 > y1)
+            result.push_back({cv::Rect(x1, y1, x2 - x1, y2 - y1), det.cls_id, det.score});
+    }
+
+    return result;
+}
+
 std::vector<uint8_t> read_binary_file(const std::string &path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file)
@@ -230,17 +500,48 @@ bool init_rknn(const std::string &model_path, RknnRuntime &runtime) {
         }
     }
 
+    if (runtime.input_attr.fmt == RKNN_TENSOR_NCHW) {
+        runtime.model_channel = runtime.input_attr.dims[1];
+        runtime.model_height = runtime.input_attr.dims[2];
+        runtime.model_width = runtime.input_attr.dims[3];
+    } else {
+        runtime.model_height = runtime.input_attr.dims[1];
+        runtime.model_width = runtime.input_attr.dims[2];
+        runtime.model_channel = runtime.input_attr.dims[3];
+    }
+    runtime.is_quant = !runtime.output_attrs.empty() &&
+                       runtime.output_attrs[0].qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC &&
+                       runtime.output_attrs[0].type == RKNN_TENSOR_INT8;
+
     std::cout << "[rknn] model=" << model_path
               << " classes=0:" << kClassLabels[0] << ",1:" << kClassLabels[1]
               << " inputs=" << runtime.io_num.n_input
               << " outputs=" << runtime.io_num.n_output
+              << " quant=" << (runtime.is_quant ? "int8" : "float")
               << " input_name=" << runtime.input_attr.name
               << " input_fmt=" << get_format_string(runtime.input_attr.fmt)
               << " input_type=" << get_type_string(runtime.input_attr.type)
               << " input_dims=";
     for (uint32_t i = 0; i < runtime.input_attr.n_dims; ++i)
         std::cout << (i ? "x" : "") << runtime.input_attr.dims[i];
-    std::cout << std::endl;
+    std::cout << " model=" << runtime.model_width << "x" << runtime.model_height << "x" << runtime.model_channel << std::endl;
+
+    for (uint32_t i = 0; i < runtime.io_num.n_output; ++i) {
+        const auto &attr = runtime.output_attrs[i];
+        std::cout << "[rknn_output] index=" << i
+                  << " name=" << attr.name
+                  << " dims=";
+        for (uint32_t d = 0; d < attr.n_dims; ++d)
+            std::cout << (d ? "x" : "") << attr.dims[d];
+        std::cout << " elems=" << attr.n_elems
+                  << " size=" << attr.size
+                  << " fmt=" << get_format_string(attr.fmt)
+                  << " type=" << get_type_string(attr.type)
+                  << " qnt=" << get_qnt_type_string(attr.qnt_type)
+                  << " zp=" << attr.zp
+                  << " scale=" << attr.scale
+                  << std::endl;
+    }
 
     runtime.ready = true;
     return true;
@@ -248,9 +549,34 @@ bool init_rknn(const std::string &model_path, RknnRuntime &runtime) {
 
 bool init_rga_cpu_output(RgaStats &rga_stats) {
     rga_stats.rga_output_format = RK_FORMAT_BGR_888;
+    rga_stats.rgb_size = static_cast<size_t>(rga_stats.output_width) * rga_stats.output_height * 3;
+    rga_stats.letterbox_width = rga_stats.output_width;
+    rga_stats.letterbox_height = rga_stats.output_height;
     rga_stats.owned_rgb.resize(rga_stats.rgb_size);
     rga_stats.rgb = rga_stats.owned_rgb.data();
     rga_stats.output_fd = -1;
+    return rga_stats.rgb != nullptr;
+}
+
+bool init_display_output(RgaStats &rga_stats, int width, int height) {
+    if (width <= 0 || height <= 0)
+        return false;
+    if (rga_stats.rgb && rga_stats.output_width == width && rga_stats.output_height == height)
+        return true;
+
+    rga_stats.output_width = width;
+    rga_stats.output_height = height;
+    rga_stats.rga_output_format = RK_FORMAT_BGR_888;
+    rga_stats.letterbox = false;
+    rga_stats.rgb_size = static_cast<size_t>(width) * height * 3;
+    rga_stats.letterbox_x = 0;
+    rga_stats.letterbox_y = 0;
+    rga_stats.letterbox_width = width;
+    rga_stats.letterbox_height = height;
+    rga_stats.letterbox_scale = 1.0;
+    rga_stats.output_fd = -1;
+    rga_stats.owned_rgb.assign(rga_stats.rgb_size, 0);
+    rga_stats.rgb = rga_stats.owned_rgb.data();
     return rga_stats.rgb != nullptr;
 }
 
@@ -290,7 +616,12 @@ bool bind_rga_output_to_rknn_input(RknnRuntime &runtime, RgaStats &rga_stats) {
     return true;
 }
 
-bool run_rknn_on_rgb(RknnRuntime &runtime, RgaStats &rga_stats, RknnStats &rknn_stats) {
+bool run_rknn_on_rgb(RknnRuntime &runtime,
+                     RgaStats &rga_stats,
+                     RknnStats &rknn_stats,
+                     int src_width,
+                     int src_height,
+                     std::vector<DetectBox> *detections) {
     if (!runtime.ready || !runtime.input_mem_ready || !rga_stats.rgb)
         return false;
 
@@ -301,7 +632,7 @@ bool run_rknn_on_rgb(RknnRuntime &runtime, RgaStats &rga_stats, RknnStats &rknn_
     if (ret == RKNN_SUCC) {
         for (uint32_t i = 0; i < runtime.io_num.n_output; ++i) {
             outputs[i].index = i;
-            outputs[i].want_float = 1;
+            outputs[i].want_float = runtime.is_quant ? 0 : 1;
             outputs[i].is_prealloc = 0;
         }
         ret = rknn_outputs_get(runtime.ctx, runtime.io_num.n_output, outputs.data(), nullptr);
@@ -314,10 +645,46 @@ bool run_rknn_on_rgb(RknnRuntime &runtime, RgaStats &rga_stats, RknnStats &rknn_
         return false;
     }
 
+    if (detections)
+        *detections = post_process_yolo11(runtime, outputs, rga_stats, src_width, src_height);
+
     rknn_outputs_release(runtime.ctx, runtime.io_num.n_output, outputs.data());
     rknn_stats.frames++;
     rknn_stats.total_ms += std::chrono::duration<double, std::milli>(end - begin).count();
     return true;
+}
+
+bool update_letterbox_region(RgaStats &rga_stats, int width, int height) {
+    if (!rga_stats.letterbox) {
+        rga_stats.letterbox_x = 0;
+        rga_stats.letterbox_y = 0;
+        rga_stats.letterbox_width = rga_stats.output_width;
+        rga_stats.letterbox_height = rga_stats.output_height;
+        rga_stats.letterbox_scale = static_cast<double>(rga_stats.output_width) / static_cast<double>(width);
+        return true;
+    }
+
+    double scale_w = static_cast<double>(rga_stats.output_width) / static_cast<double>(width);
+    double scale_h = static_cast<double>(rga_stats.output_height) / static_cast<double>(height);
+    double scale = scale_w < scale_h ? scale_w : scale_h;
+    int resized_w = static_cast<int>(width * scale + 0.5);
+    int resized_h = static_cast<int>(height * scale + 0.5);
+
+    if (resized_w <= 0 || resized_h <= 0)
+        return false;
+
+    rga_stats.letterbox_width = resized_w;
+    rga_stats.letterbox_height = resized_h;
+    rga_stats.letterbox_x = (rga_stats.output_width - resized_w) / 2;
+    rga_stats.letterbox_y = (rga_stats.output_height - resized_h) / 2;
+    rga_stats.letterbox_scale = scale;
+    return true;
+}
+
+void fill_letterbox_background(RgaStats &rga_stats) {
+    if (!rga_stats.letterbox || !rga_stats.rgb)
+        return;
+    std::memset(rga_stats.rgb, 114, rga_stats.rgb_size);
 }
 
 bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
@@ -336,16 +703,39 @@ bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
     if (width <= 0 || height <= 0 || hor_stride <= 0 || ver_stride <= 0)
         return false;
 
+    if (!rga_stats.rgb && rga_stats.rga_output_format == RK_FORMAT_BGR_888 && !rga_stats.letterbox) {
+        if (!init_display_output(rga_stats, width, height))
+            return false;
+    }
+
     if (!rga_stats.rgb)
         return false;
 
+    if (!rga_stats.letterbox && rga_stats.rga_output_format == RK_FORMAT_BGR_888 &&
+        (rga_stats.output_width != width || rga_stats.output_height != height)) {
+        if (!init_display_output(rga_stats, width, height))
+            return false;
+    }
+
+    if (!update_letterbox_region(rga_stats, width, height))
+        return false;
+    fill_letterbox_background(rga_stats);
+
     rga_buffer_t dst{};
-    bool dst_is_fd = rga_stats.output_fd >= 0;
+    bool dst_is_fd = rga_stats.output_fd >= 0 && !rga_stats.letterbox;
     if (dst_is_fd) {
         dst = wrapbuffer_fd(rga_stats.output_fd,
                             rga_stats.output_width,
                             rga_stats.output_height,
                             rga_stats.rga_output_format);
+    } else if (rga_stats.letterbox) {
+        size_t dst_offset = (static_cast<size_t>(rga_stats.letterbox_y) * rga_stats.output_width + rga_stats.letterbox_x) * 3;
+        dst = wrapbuffer_virtualaddr(rga_stats.rgb + dst_offset,
+                                     rga_stats.letterbox_width,
+                                     rga_stats.letterbox_height,
+                                     rga_stats.rga_output_format,
+                                     rga_stats.output_width,
+                                     rga_stats.output_height - rga_stats.letterbox_y);
     } else {
         dst = wrapbuffer_virtualaddr(rga_stats.rgb,
                                      rga_stats.output_width,
@@ -408,38 +798,49 @@ bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
     return true;
 }
 
-void show_frame(DisplayState &display, const RgaStats &rga_stats, const DecodeStats &stats, const RknnStats &rknn_stats) {
-    if (!display.enabled || !rga_stats.rgb)
+void show_frame(DisplayState &display, const RgaStats &rga_disp_stats, const DecodeStats &stats) {
+    if (!display.enabled || !rga_disp_stats.rgb)
         return;
 
     const auto now = std::chrono::steady_clock::now();
-    if (elapsed_sec(display.last_show, now) < 0.066)
+    if (elapsed_sec(display.last_show, now) < 0.033)
         return;
     display.last_show = now;
 
-    cv::Mat bgr(rga_stats.output_height, rga_stats.output_width, CV_8UC3, rga_stats.rgb);
-    if (rga_stats.rga_output_format != RK_FORMAT_BGR_888) {
-        if (display.bgr.size() != rga_stats.rgb_size)
-            display.bgr.resize(rga_stats.rgb_size);
+    cv::Mat bgr(rga_disp_stats.output_height, rga_disp_stats.output_width, CV_8UC3, rga_disp_stats.rgb);
 
-        cv::Mat rgb(rga_stats.output_height, rga_stats.output_width, CV_8UC3, rga_stats.rgb);
-        bgr = cv::Mat(rga_stats.output_height, rga_stats.output_width, CV_8UC3, display.bgr.data());
-        cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+    std::vector<DetectBox> current_boxes;
+    double current_rknn_ms = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(g_result_mutex);
+        current_boxes = g_latest_result.boxes;
+        current_rknn_ms = g_latest_result.rknn_ms;
+    }
+
+    for (const auto &det : current_boxes) {
+        cv::rectangle(bgr, det.rect, cv::Scalar(0, 0, 255), 2);
+        const char *label = det.cls_id >= 0 && det.cls_id < kClassCount ? kClassLabels[det.cls_id] : "unknown";
+        char text[96];
+        std::snprintf(text, sizeof(text), "%s %.2f", label, det.score);
+        int base_line = 0;
+        cv::Size text_size = cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &base_line);
+        int text_y = std::max(0, det.rect.y - text_size.height - 4);
+        cv::rectangle(bgr,
+                      cv::Rect(det.rect.x, text_y, std::min(text_size.width + 6, bgr.cols - det.rect.x), text_size.height + base_line + 6),
+                      cv::Scalar(0, 0, 255),
+                      cv::FILLED);
+        cv::putText(bgr, text, cv::Point(det.rect.x + 3, text_y + text_size.height + 2),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1);
     }
 
     double total = elapsed_sec(stats.start, now);
     double fps = total > 0 ? static_cast<double>(stats.frames) / total : 0.0;
-    double rknn_fps = total > 0 ? static_cast<double>(rknn_stats.frames) / total : 0.0;
-    double rknn_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
 
     char line1[160];
-    char line2[160];
-    std::snprintf(line1, sizeof(line1), "FPS %.2f  RKNN FPS %.2f  RKNN %.2f ms", fps, rknn_fps, rknn_ms);
-    std::snprintf(line2, sizeof(line2), "classes: 0=%s  1=%s", kClassLabels[0], kClassLabels[1]);
+    std::snprintf(line1, sizeof(line1), "Video FPS %.1f  |  RKNN %.1f ms", fps, current_rknn_ms);
 
-    cv::rectangle(bgr, cv::Rect(0, 0, rga_stats.output_width, 70), cv::Scalar(0, 0, 0), cv::FILLED);
+    cv::rectangle(bgr, cv::Rect(0, 0, rga_disp_stats.output_width, 40), cv::Scalar(0, 0, 0), cv::FILLED);
     cv::putText(bgr, line1, cv::Point(12, 28), cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(0, 255, 0), 2);
-    cv::putText(bgr, line2, cv::Point(12, 56), cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 255, 255), 1);
 
     cv::imshow("rtsp-mpp-rga-rknn", bgr);
     int key = cv::waitKey(1);
@@ -450,9 +851,7 @@ void show_frame(DisplayState &display, const RgaStats &rga_stats, const DecodeSt
 void start_async_worker(AsyncRknnWorker &worker,
                         RgaStats &rga_stats,
                         RknnRuntime &rknn_runtime,
-                        RknnStats &rknn_stats,
-                        DecodeStats &stats,
-                        DisplayState &display) {
+                        RknnStats &rknn_stats) {
     worker.thread = std::thread([&]() {
         while (true) {
             MppFrame frame = nullptr;
@@ -467,8 +866,20 @@ void start_async_worker(AsyncRknnWorker &worker,
 
             if (frame) {
                 if (run_rga_on_frame(frame, rga_stats)) {
-                    run_rknn_on_rgb(rknn_runtime, rga_stats, rknn_stats);
-                    show_frame(display, rga_stats, stats, rknn_stats);
+                    std::vector<DetectBox> detections;
+                    run_rknn_on_rgb(rknn_runtime,
+                                    rga_stats,
+                                    rknn_stats,
+                                    mpp_frame_get_width(frame),
+                                    mpp_frame_get_height(frame),
+                                    &detections);
+
+                    double rknn_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
+                    {
+                        std::lock_guard<std::mutex> res_lock(g_result_mutex);
+                        g_latest_result.boxes = std::move(detections);
+                        g_latest_result.rknn_ms = rknn_ms;
+                    }
                 }
                 mpp_frame_deinit(&frame);
             }
@@ -543,6 +954,7 @@ void drain_frames(MppCtx ctx,
                   MppApi *mpi,
                   DecodeStats &stats,
                   RgaStats &rga_stats,
+                  RgaStats *rga_disp_stats,
                   RknnRuntime &rknn_runtime,
                   RknnStats &rknn_stats,
                   DisplayState &display,
@@ -601,14 +1013,29 @@ void drain_frames(MppCtx ctx,
                 if (options.mode == RunMode::DecodeOnly) {
                     mpp_frame_deinit(&frame);
                 } else if (options.mode == RunMode::AsyncRknn && async_worker) {
+                    if (display.enabled && rga_disp_stats && run_rga_on_frame(frame, *rga_disp_stats))
+                        show_frame(display, *rga_disp_stats, stats);
                     submit_async_frame(*async_worker, frame);
                     frame = nullptr;
                     stats.async_drop = async_worker->dropped;
                 } else {
                     if (run_rga_on_frame(frame, rga_stats)) {
-                        if (options.mode == RunMode::SyncRknn)
-                            run_rknn_on_rgb(rknn_runtime, rga_stats, rknn_stats);
-                        show_frame(display, rga_stats, stats, rknn_stats);
+                        if (options.mode == RunMode::SyncRknn) {
+                            std::vector<DetectBox> detections;
+                            run_rknn_on_rgb(rknn_runtime,
+                                            rga_stats,
+                                            rknn_stats,
+                                            mpp_frame_get_width(frame),
+                                            mpp_frame_get_height(frame),
+                                            &detections);
+                            double rknn_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
+                            {
+                                std::lock_guard<std::mutex> res_lock(g_result_mutex);
+                                g_latest_result.boxes = std::move(detections);
+                                g_latest_result.rknn_ms = rknn_ms;
+                            }
+                        }
+                        show_frame(display, rga_stats, stats);
                     }
                     mpp_frame_deinit(&frame);
                 }
@@ -629,6 +1056,7 @@ bool send_sample_to_mpp(GstSample *sample,
                         MppApi *mpi,
                         DecodeStats &stats,
                         RgaStats &rga_stats,
+                        RgaStats *rga_disp_stats,
                         RknnRuntime &rknn_runtime,
                         RknnStats &rknn_stats,
                         DisplayState &display,
@@ -663,7 +1091,7 @@ bool send_sample_to_mpp(GstSample *sample,
             stats.packets++;
             break;
         }
-        drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display, options, async_worker);
+        drain_frames(ctx, mpi, stats, rga_stats, rga_disp_stats, rknn_runtime, rknn_stats, display, options, async_worker);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
@@ -673,7 +1101,7 @@ bool send_sample_to_mpp(GstSample *sample,
     if (!ok)
         stats.errors++;
 
-    drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display, options, async_worker);
+    drain_frames(ctx, mpi, stats, rga_stats, rga_disp_stats, rknn_runtime, rknn_stats, display, options, async_worker);
     return ok;
 }
 
@@ -770,12 +1198,15 @@ int main(int argc, char **argv) {
 
     DecodeStats stats;
     RgaStats rga_stats;
+    RgaStats rga_disp_stats;
+    RgaStats *rga_disp_stats_ptr = nullptr;
     RknnRuntime rknn_runtime;
     RknnStats rknn_stats;
     AsyncRknnWorker async_worker;
     AsyncRknnWorker *async_worker_ptr = nullptr;
 
     if (needs_rknn(options.mode)) {
+        rga_stats.letterbox = true;
         if (!init_rknn(model_path, rknn_runtime) || !bind_rga_output_to_rknn_input(rknn_runtime, rga_stats)) {
             gst_object_unref(sink);
             gst_object_unref(pipeline);
@@ -794,6 +1225,21 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (options.mode == RunMode::AsyncRknn && display.enabled) {
+        if (!init_rga_cpu_output(rga_disp_stats)) {
+            std::cerr << "[rga_error] create display output buffer failed" << std::endl;
+            gst_object_unref(sink);
+            gst_object_unref(pipeline);
+            if (rknn_runtime.ctx && rknn_runtime.input_mem)
+                rknn_destroy_mem(rknn_runtime.ctx, rknn_runtime.input_mem);
+            if (rknn_runtime.ctx)
+                rknn_destroy(rknn_runtime.ctx);
+            mpp_destroy(ctx);
+            return 1;
+        }
+        rga_disp_stats_ptr = &rga_disp_stats;
+    }
+
     std::cout << "[start] url=" << url << " codec=H264 run_seconds=" << run_seconds
               << " mode=" << mode_name(options.mode)
               << " model=" << (needs_rknn(options.mode) ? model_path : "disabled")
@@ -803,7 +1249,7 @@ int main(int argc, char **argv) {
         cv::namedWindow("rtsp-mpp-rga-rknn", cv::WINDOW_NORMAL);
 
     if (options.mode == RunMode::AsyncRknn) {
-        start_async_worker(async_worker, rga_stats, rknn_runtime, rknn_stats, stats, display);
+        start_async_worker(async_worker, rga_stats, rknn_runtime, rknn_stats);
         async_worker_ptr = &async_worker;
     }
 
@@ -838,11 +1284,11 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        send_sample_to_mpp(sample, ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display, options, async_worker_ptr);
+        send_sample_to_mpp(sample, ctx, mpi, stats, rga_stats, rga_disp_stats_ptr, rknn_runtime, rknn_stats, display, options, async_worker_ptr);
         gst_sample_unref(sample);
     }
 
-    drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display, options, async_worker_ptr, true);
+    drain_frames(ctx, mpi, stats, rga_stats, rga_disp_stats_ptr, rknn_runtime, rknn_stats, display, options, async_worker_ptr, true);
 
     if (async_worker_ptr)
         stop_async_worker(*async_worker_ptr, stats);

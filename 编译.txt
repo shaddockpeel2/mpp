@@ -1,0 +1,11 @@
+
+cd /home/linaro/mpp
+g++ -std=c++17 -O2 -Wall -Wextra \
+  -I"/home/linaro/YOLO11_RK3588_object_detect-main/3rdparty/rknpu2/include" \
+  -I"/home/linaro/mpp/inc" \
+  -I"/home/linaro/mpp/mpp/inc" \
+  -I"/home/linaro/mpp/mpp/base/inc" \
+  "rtsp_mpp_decode_test.cpp" \
+  -o "rtsp_mpp_decode_test" \
+  $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0 opencv4 rockchip_mpp) \
+  -lrga -lrknnrt -lpthread
