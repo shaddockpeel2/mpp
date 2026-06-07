@@ -3,12 +3,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -32,6 +34,18 @@ namespace {
 std::atomic<bool> g_running{true};
 const char *kDefaultModelPath = "/home/linaro/mpp/models/work_clothes/best_rk3568.rknn";
 const char *kClassLabels[] = {"work_clothes", "casual_clothes"};
+
+enum class RunMode {
+    DecodeOnly,
+    RgaOnly,
+    SyncRknn,
+    AsyncRknn,
+};
+
+struct RunOptions {
+    RunMode mode = RunMode::SyncRknn;
+    bool show = false;
+};
 
 struct DisplayState {
     bool enabled = false;
@@ -63,6 +77,7 @@ struct RgaStats {
     uint64_t fd_input_failures = 0;
     uint64_t virtual_input_frames = 0;
     uint64_t fd_output_frames = 0;
+    uint64_t virtual_output_frames = 0;
     uint64_t fd_output_failures = 0;
     std::unordered_set<int> bad_input_fds;
     double total_ms = 0.0;
@@ -72,6 +87,7 @@ struct RgaStats {
     size_t rgb_size = 0;
     int output_fd = -1;
     uint8_t *rgb = nullptr;
+    std::vector<uint8_t> owned_rgb;
 
     RgaStats() {
         rgb_size = static_cast<size_t>(output_width) * output_height * 3;
@@ -86,6 +102,7 @@ struct DecodeStats {
     uint64_t packets = 0;
     uint64_t errors = 0;
     uint64_t discard = 0;
+    uint64_t async_drop = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t hor_stride = 0;
@@ -97,8 +114,32 @@ struct DecodeStats {
     uint64_t last_rga_frames = 0;
 };
 
+struct AsyncRknnWorker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread thread;
+    MppFrame pending = nullptr;
+    bool stop = false;
+    uint64_t dropped = 0;
+};
+
 void on_signal(int) {
     g_running = false;
+}
+
+const char *mode_name(RunMode mode) {
+    switch (mode) {
+        case RunMode::DecodeOnly:
+            return "decode-only";
+        case RunMode::RgaOnly:
+            return "rga-only";
+        case RunMode::SyncRknn:
+            return "sync-rknn";
+        case RunMode::AsyncRknn:
+            return "async-rknn";
+        default:
+            return "unknown";
+    }
 }
 
 const char *format_name(uint32_t fmt) {
@@ -109,6 +150,17 @@ const char *format_name(uint32_t fmt) {
             return "NV21/YUV420SP_VU";
         case MPP_FMT_YUV420P:
             return "YUV420P";
+        default:
+            return "UNKNOWN";
+    }
+}
+
+const char *rga_format_name(int fmt) {
+    switch (fmt) {
+        case RK_FORMAT_RGB_888:
+            return "RGB888";
+        case RK_FORMAT_BGR_888:
+            return "BGR888";
         default:
             return "UNKNOWN";
     }
@@ -194,6 +246,14 @@ bool init_rknn(const std::string &model_path, RknnRuntime &runtime) {
     return true;
 }
 
+bool init_rga_cpu_output(RgaStats &rga_stats) {
+    rga_stats.rga_output_format = RK_FORMAT_BGR_888;
+    rga_stats.owned_rgb.resize(rga_stats.rgb_size);
+    rga_stats.rgb = rga_stats.owned_rgb.data();
+    rga_stats.output_fd = -1;
+    return rga_stats.rgb != nullptr;
+}
+
 bool bind_rga_output_to_rknn_input(RknnRuntime &runtime, RgaStats &rga_stats) {
     if (!runtime.ready)
         return false;
@@ -276,13 +336,22 @@ bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
     if (width <= 0 || height <= 0 || hor_stride <= 0 || ver_stride <= 0)
         return false;
 
-    if (rga_stats.output_fd < 0 || !rga_stats.rgb)
+    if (!rga_stats.rgb)
         return false;
 
-    rga_buffer_t dst = wrapbuffer_fd(rga_stats.output_fd,
+    rga_buffer_t dst{};
+    bool dst_is_fd = rga_stats.output_fd >= 0;
+    if (dst_is_fd) {
+        dst = wrapbuffer_fd(rga_stats.output_fd,
+                            rga_stats.output_width,
+                            rga_stats.output_height,
+                            rga_stats.rga_output_format);
+    } else {
+        dst = wrapbuffer_virtualaddr(rga_stats.rgb,
                                      rga_stats.output_width,
                                      rga_stats.output_height,
                                      rga_stats.rga_output_format);
+    }
 
     auto run_resize = [&](rga_buffer_t src) {
         auto begin = std::chrono::steady_clock::now();
@@ -301,7 +370,10 @@ bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
         IM_STATUS status = run_resize(src);
         if (status == IM_STATUS_SUCCESS) {
             rga_stats.fd_input_frames++;
-            rga_stats.fd_output_frames++;
+            if (dst_is_fd)
+                rga_stats.fd_output_frames++;
+            else
+                rga_stats.virtual_output_frames++;
             rga_stats.frames++;
             return true;
         }
@@ -328,7 +400,10 @@ bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
     }
 
     rga_stats.virtual_input_frames++;
-    rga_stats.fd_output_frames++;
+    if (dst_is_fd)
+        rga_stats.fd_output_frames++;
+    else
+        rga_stats.virtual_output_frames++;
     rga_stats.frames++;
     return true;
 }
@@ -338,16 +413,19 @@ void show_frame(DisplayState &display, const RgaStats &rga_stats, const DecodeSt
         return;
 
     const auto now = std::chrono::steady_clock::now();
-    if (elapsed_sec(display.last_show, now) < 0.03)
+    if (elapsed_sec(display.last_show, now) < 0.066)
         return;
     display.last_show = now;
 
-    if (display.bgr.size() != rga_stats.rgb_size)
-        display.bgr.resize(rga_stats.rgb_size);
+    cv::Mat bgr(rga_stats.output_height, rga_stats.output_width, CV_8UC3, rga_stats.rgb);
+    if (rga_stats.rga_output_format != RK_FORMAT_BGR_888) {
+        if (display.bgr.size() != rga_stats.rgb_size)
+            display.bgr.resize(rga_stats.rgb_size);
 
-    cv::Mat rgb(rga_stats.output_height, rga_stats.output_width, CV_8UC3, rga_stats.rgb);
-    cv::Mat bgr(rga_stats.output_height, rga_stats.output_width, CV_8UC3, display.bgr.data());
-    cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+        cv::Mat rgb(rga_stats.output_height, rga_stats.output_width, CV_8UC3, rga_stats.rgb);
+        bgr = cv::Mat(rga_stats.output_height, rga_stats.output_width, CV_8UC3, display.bgr.data());
+        cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+    }
 
     double total = elapsed_sec(stats.start, now);
     double fps = total > 0 ? static_cast<double>(stats.frames) / total : 0.0;
@@ -369,7 +447,108 @@ void show_frame(DisplayState &display, const RgaStats &rga_stats, const DecodeSt
         g_running = false;
 }
 
-void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_stats, RknnRuntime &rknn_runtime, RknnStats &rknn_stats, DisplayState &display, bool final_drain = false) {
+void start_async_worker(AsyncRknnWorker &worker,
+                        RgaStats &rga_stats,
+                        RknnRuntime &rknn_runtime,
+                        RknnStats &rknn_stats,
+                        DecodeStats &stats,
+                        DisplayState &display) {
+    worker.thread = std::thread([&]() {
+        while (true) {
+            MppFrame frame = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(worker.mutex);
+                worker.cv.wait(lock, [&]() { return worker.stop || worker.pending != nullptr; });
+                if (worker.stop && !worker.pending)
+                    break;
+                frame = worker.pending;
+                worker.pending = nullptr;
+            }
+
+            if (frame) {
+                if (run_rga_on_frame(frame, rga_stats)) {
+                    run_rknn_on_rgb(rknn_runtime, rga_stats, rknn_stats);
+                    show_frame(display, rga_stats, stats, rknn_stats);
+                }
+                mpp_frame_deinit(&frame);
+            }
+        }
+    });
+}
+
+void submit_async_frame(AsyncRknnWorker &worker, MppFrame frame) {
+    std::lock_guard<std::mutex> lock(worker.mutex);
+    if (worker.pending) {
+        mpp_frame_deinit(&worker.pending);
+        worker.dropped++;
+    }
+    worker.pending = frame;
+    worker.cv.notify_one();
+}
+
+void stop_async_worker(AsyncRknnWorker &worker, DecodeStats &stats) {
+    {
+        std::lock_guard<std::mutex> lock(worker.mutex);
+        worker.stop = true;
+        stats.async_drop = worker.dropped;
+    }
+    worker.cv.notify_one();
+    if (worker.thread.joinable())
+        worker.thread.join();
+}
+
+void log_stats(DecodeStats &stats, const RgaStats &rga_stats, const RknnStats &rknn_stats) {
+    auto now = std::chrono::steady_clock::now();
+    double log_delta = elapsed_sec(stats.last_log, now);
+    if (log_delta < 2.0)
+        return;
+
+    double total = elapsed_sec(stats.start, now);
+    double fps = static_cast<double>(stats.frames - stats.last_frames) / log_delta;
+    double rga_fps = static_cast<double>(rga_stats.frames - stats.last_rga_frames) / log_delta;
+    double rga_avg_ms = rga_stats.frames > 0 ? rga_stats.total_ms / static_cast<double>(rga_stats.frames) : 0.0;
+    double rknn_avg_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
+
+    std::cout << "[decode] time=" << total
+              << "s fps=" << fps
+              << " packets=" << stats.packets
+              << " frames=" << stats.frames
+              << " size=" << stats.width << "x" << stats.height
+              << " stride=" << stats.hor_stride << "x" << stats.ver_stride
+              << " fmt=" << format_name(stats.fmt)
+              << " rga_fps=" << rga_fps
+              << " rga_avg_ms=" << rga_avg_ms
+              << " rga_out=" << rga_stats.output_width << "x" << rga_stats.output_height << " " << rga_format_name(rga_stats.rga_output_format)
+              << " rga_fd_in=" << rga_stats.fd_input_frames
+              << " rga_fd_out=" << rga_stats.fd_output_frames
+              << " rga_virt_out=" << rga_stats.virtual_output_frames
+              << " rga_fd_fail=" << rga_stats.fd_input_failures
+              << " rga_bad_fd=" << rga_stats.bad_input_fds.size()
+              << " rga_virt_in=" << rga_stats.virtual_input_frames
+              << " rknn_frames=" << rknn_stats.frames
+              << " rknn_avg_ms=" << rknn_avg_ms
+              << " async_drop=" << stats.async_drop
+              << " err=" << stats.errors
+              << " discard=" << stats.discard
+              << " rga_err=" << rga_stats.errors
+              << " rknn_err=" << rknn_stats.errors
+              << std::endl;
+
+    stats.last_log = now;
+    stats.last_frames = stats.frames;
+    stats.last_rga_frames = rga_stats.frames;
+}
+
+void drain_frames(MppCtx ctx,
+                  MppApi *mpi,
+                  DecodeStats &stats,
+                  RgaStats &rga_stats,
+                  RknnRuntime &rknn_runtime,
+                  RknnStats &rknn_stats,
+                  DisplayState &display,
+                  const RunOptions &options,
+                  AsyncRknnWorker *async_worker,
+                  bool final_drain = false) {
     int idle_rounds = 0;
 
     while (g_running || final_drain) {
@@ -404,6 +583,7 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_sta
                       << " stride=" << stats.hor_stride << "x" << stats.ver_stride
                       << " fmt=" << format_name(stats.fmt) << "(" << stats.fmt << ")"
                       << std::endl;
+            mpp_frame_deinit(&frame);
         } else {
             uint32_t err = mpp_frame_get_errinfo(frame);
             uint32_t drop = mpp_frame_get_discard(frame);
@@ -417,56 +597,43 @@ void drain_frames(MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_sta
                 stats.hor_stride = mpp_frame_get_hor_stride(frame);
                 stats.ver_stride = mpp_frame_get_ver_stride(frame);
                 stats.fmt = static_cast<uint32_t>(mpp_frame_get_fmt(frame));
-                if (run_rga_on_frame(frame, rga_stats)) {
-                    run_rknn_on_rgb(rknn_runtime, rga_stats, rknn_stats);
-                    show_frame(display, rga_stats, stats, rknn_stats);
+
+                if (options.mode == RunMode::DecodeOnly) {
+                    mpp_frame_deinit(&frame);
+                } else if (options.mode == RunMode::AsyncRknn && async_worker) {
+                    submit_async_frame(*async_worker, frame);
+                    frame = nullptr;
+                    stats.async_drop = async_worker->dropped;
+                } else {
+                    if (run_rga_on_frame(frame, rga_stats)) {
+                        if (options.mode == RunMode::SyncRknn)
+                            run_rknn_on_rgb(rknn_runtime, rga_stats, rknn_stats);
+                        show_frame(display, rga_stats, stats, rknn_stats);
+                    }
+                    mpp_frame_deinit(&frame);
                 }
+            } else {
+                mpp_frame_deinit(&frame);
             }
         }
 
-        mpp_frame_deinit(&frame);
-
-        auto now = std::chrono::steady_clock::now();
-        double log_delta = elapsed_sec(stats.last_log, now);
-        if (log_delta >= 2.0) {
-            double total = elapsed_sec(stats.start, now);
-            double fps = static_cast<double>(stats.frames - stats.last_frames) / log_delta;
-            double rga_fps = static_cast<double>(rga_stats.frames - stats.last_rga_frames) / log_delta;
-            double rga_avg_ms = rga_stats.frames > 0 ? rga_stats.total_ms / static_cast<double>(rga_stats.frames) : 0.0;
-            double rknn_avg_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
-            std::cout << "[decode] time=" << total
-                      << "s fps=" << fps
-                      << " packets=" << stats.packets
-                      << " frames=" << stats.frames
-                      << " size=" << stats.width << "x" << stats.height
-                      << " stride=" << stats.hor_stride << "x" << stats.ver_stride
-                      << " fmt=" << format_name(stats.fmt)
-                      << " rga_fps=" << rga_fps
-                      << " rga_avg_ms=" << rga_avg_ms
-                      << " rga_out=" << rga_stats.output_width << "x" << rga_stats.output_height << " RGB888 fd->rknn_io_mem"
-                      << " rga_fd_in=" << rga_stats.fd_input_frames
-                      << " rga_fd_out=" << rga_stats.fd_output_frames
-                      << " rga_fd_fail=" << rga_stats.fd_input_failures
-                      << " rga_bad_fd=" << rga_stats.bad_input_fds.size()
-                      << " rga_virt_in=" << rga_stats.virtual_input_frames
-                      << " rknn_frames=" << rknn_stats.frames
-                      << " rknn_avg_ms=" << rknn_avg_ms
-                      << " err=" << stats.errors
-                      << " discard=" << stats.discard
-                      << " rga_err=" << rga_stats.errors
-                      << " rknn_err=" << rknn_stats.errors
-                      << std::endl;
-            stats.last_log = now;
-            stats.last_frames = stats.frames;
-            stats.last_rga_frames = rga_stats.frames;
-        }
+        log_stats(stats, rga_stats, rknn_stats);
 
         if (!final_drain)
             break;
     }
 }
 
-bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats &stats, RgaStats &rga_stats, RknnRuntime &rknn_runtime, RknnStats &rknn_stats, DisplayState &display) {
+bool send_sample_to_mpp(GstSample *sample,
+                        MppCtx ctx,
+                        MppApi *mpi,
+                        DecodeStats &stats,
+                        RgaStats &rga_stats,
+                        RknnRuntime &rknn_runtime,
+                        RknnStats &rknn_stats,
+                        DisplayState &display,
+                        const RunOptions &options,
+                        AsyncRknnWorker *async_worker) {
     GstBuffer *buffer = gst_sample_get_buffer(sample);
     if (!buffer)
         return false;
@@ -496,7 +663,7 @@ bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats 
             stats.packets++;
             break;
         }
-        drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display);
+        drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display, options, async_worker);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
@@ -506,7 +673,7 @@ bool send_sample_to_mpp(GstSample *sample, MppCtx ctx, MppApi *mpi, DecodeStats 
     if (!ok)
         stats.errors++;
 
-    drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display);
+    drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display, options, async_worker);
     return ok;
 }
 
@@ -517,7 +684,15 @@ std::string build_pipeline(const std::string &url) {
            "! rtph264depay "
            "! h264parse config-interval=-1 "
            "! video/x-h264,stream-format=byte-stream,alignment=au "
-           "! appsink name=sink emit-signals=false sync=false max-buffers=8 drop=true";
+           "! appsink name=sink emit-signals=false sync=false max-buffers=64 drop=false";
+}
+
+bool needs_rga(RunMode mode) {
+    return mode != RunMode::DecodeOnly;
+}
+
+bool needs_rknn(RunMode mode) {
+    return mode == RunMode::SyncRknn || mode == RunMode::AsyncRknn;
 }
 
 }  // namespace
@@ -529,17 +704,32 @@ int main(int argc, char **argv) {
     std::string url = "rtsp://admin:admin@192.168.1.14/live/chn=0";
     int run_seconds = 20;
     std::string model_path = kDefaultModelPath;
+    RunOptions options;
     DisplayState display;
 
-    if (argc > 1)
-        url = argv[1];
-    if (argc > 2)
-        run_seconds = std::atoi(argv[2]);
-    if (argc > 3)
-        model_path = argv[3];
-    for (int i = 4; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--show") == 0)
+    int positional = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--show") == 0) {
+            options.show = true;
             display.enabled = true;
+        } else if (std::strcmp(argv[i], "--decode-only") == 0) {
+            options.mode = RunMode::DecodeOnly;
+        } else if (std::strcmp(argv[i], "--rga-only") == 0) {
+            options.mode = RunMode::RgaOnly;
+        } else if (std::strcmp(argv[i], "--sync") == 0) {
+            options.mode = RunMode::SyncRknn;
+        } else if (std::strcmp(argv[i], "--async") == 0) {
+            options.mode = RunMode::AsyncRknn;
+        } else if (positional == 0) {
+            url = argv[i];
+            positional++;
+        } else if (positional == 1) {
+            run_seconds = std::atoi(argv[i]);
+            positional++;
+        } else if (positional == 2) {
+            model_path = argv[i];
+            positional++;
+        }
     }
 
     gst_init(&argc, &argv);
@@ -578,28 +768,47 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    gst_element_set_state(pipeline, GST_STATE_PLAYING);
-
     DecodeStats stats;
     RgaStats rga_stats;
     RknnRuntime rknn_runtime;
     RknnStats rknn_stats;
-    if (!init_rknn(model_path, rknn_runtime) || !bind_rga_output_to_rknn_input(rknn_runtime, rga_stats)) {
-        gst_object_unref(sink);
-        gst_object_unref(pipeline);
-        if (rknn_runtime.ctx)
-            rknn_destroy(rknn_runtime.ctx);
-        mpp_destroy(ctx);
-        return 1;
+    AsyncRknnWorker async_worker;
+    AsyncRknnWorker *async_worker_ptr = nullptr;
+
+    if (needs_rknn(options.mode)) {
+        if (!init_rknn(model_path, rknn_runtime) || !bind_rga_output_to_rknn_input(rknn_runtime, rga_stats)) {
+            gst_object_unref(sink);
+            gst_object_unref(pipeline);
+            if (rknn_runtime.ctx)
+                rknn_destroy(rknn_runtime.ctx);
+            mpp_destroy(ctx);
+            return 1;
+        }
+    } else if (needs_rga(options.mode)) {
+        if (!init_rga_cpu_output(rga_stats)) {
+            std::cerr << "[rga_error] create cpu output buffer failed" << std::endl;
+            gst_object_unref(sink);
+            gst_object_unref(pipeline);
+            mpp_destroy(ctx);
+            return 1;
+        }
     }
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(run_seconds);
 
     std::cout << "[start] url=" << url << " codec=H264 run_seconds=" << run_seconds
-              << " model=" << model_path
+              << " mode=" << mode_name(options.mode)
+              << " model=" << (needs_rknn(options.mode) ? model_path : "disabled")
               << " show=" << (display.enabled ? "on" : "off") << std::endl;
 
     if (display.enabled)
         cv::namedWindow("rtsp-mpp-rga-rknn", cv::WINDOW_NORMAL);
+
+    if (options.mode == RunMode::AsyncRknn) {
+        start_async_worker(async_worker, rga_stats, rknn_runtime, rknn_stats, stats, display);
+        async_worker_ptr = &async_worker;
+    }
+
+    gst_element_set_state(pipeline, GST_STATE_PLAYING);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(run_seconds);
 
     while (g_running && std::chrono::steady_clock::now() < deadline) {
         GstSample *sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), GST_SECOND);
@@ -629,11 +838,14 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        send_sample_to_mpp(sample, ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display);
+        send_sample_to_mpp(sample, ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display, options, async_worker_ptr);
         gst_sample_unref(sample);
     }
 
-    drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display, true);
+    drain_frames(ctx, mpi, stats, rga_stats, rknn_runtime, rknn_stats, display, options, async_worker_ptr, true);
+
+    if (async_worker_ptr)
+        stop_async_worker(*async_worker_ptr, stats);
 
     auto end = std::chrono::steady_clock::now();
     double total = elapsed_sec(stats.start, end);
@@ -644,7 +856,8 @@ int main(int argc, char **argv) {
     double rknn_avg_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
 
     std::cout << "[result] run=" << total
-              << "s packets=" << stats.packets
+              << "s mode=" << mode_name(options.mode)
+              << " packets=" << stats.packets
               << " frames=" << stats.frames
               << " avg_fps=" << avg_fps
               << " size=" << stats.width << "x" << stats.height
@@ -653,15 +866,17 @@ int main(int argc, char **argv) {
               << " rga_frames=" << rga_stats.frames
               << " rga_avg_fps=" << rga_avg_fps
               << " rga_avg_ms=" << rga_avg_ms
-              << " rga_out=" << rga_stats.output_width << "x" << rga_stats.output_height << " RGB888 fd->rknn_io_mem"
+              << " rga_out=" << rga_stats.output_width << "x" << rga_stats.output_height << " " << rga_format_name(rga_stats.rga_output_format)
               << " rga_fd_in=" << rga_stats.fd_input_frames
               << " rga_fd_out=" << rga_stats.fd_output_frames
+              << " rga_virt_out=" << rga_stats.virtual_output_frames
               << " rga_fd_fail=" << rga_stats.fd_input_failures
               << " rga_bad_fd=" << rga_stats.bad_input_fds.size()
               << " rga_virt_in=" << rga_stats.virtual_input_frames
               << " rknn_frames=" << rknn_stats.frames
               << " rknn_avg_fps=" << rknn_avg_fps
               << " rknn_avg_ms=" << rknn_avg_ms
+              << " async_drop=" << stats.async_drop
               << " err=" << stats.errors
               << " discard=" << stats.discard
               << " rga_err=" << rga_stats.errors
