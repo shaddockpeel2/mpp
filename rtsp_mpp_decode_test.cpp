@@ -34,7 +34,10 @@ extern "C" {
 
 namespace {
 
+// 进程级运行开关：信号处理、主循环、解码排空和异步线程都会读取它。
 std::atomic<bool> g_running{true};
+
+// 默认 RKNN 模型和检测类别。当前后处理逻辑按 YOLO11 的 3 分支输出解析。
 const char *kDefaultModelPath = "/home/linaro/mpp/models/work_clothes/best_rk3568.rknn";
 const char *kClassLabels[] = {"work_clothes", "casual_clothes"};
 constexpr int kClassCount = static_cast<int>(sizeof(kClassLabels) / sizeof(kClassLabels[0]));
@@ -42,12 +45,14 @@ constexpr int kMaxDetections = 128;
 constexpr float kBoxThreshold = 0.45f;
 constexpr float kNmsThreshold = 0.45f;
 
+// 单个检测框，坐标已经映射回原始视频帧。
 struct DetectBox {
     cv::Rect rect;
     int cls_id = 0;
     float score = 0.0f;
 };
 
+// 用于显示线程读取的最新检测结果。
 struct DetectResult {
     std::vector<DetectBox> boxes;
     double rknn_ms = 0.0;
@@ -56,6 +61,7 @@ struct DetectResult {
 std::mutex g_result_mutex;
 DetectResult g_latest_result;
 
+// 性能测试模式：从只解码到同步/异步 AI 推理逐级打开链路。
 enum class RunMode {
     DecodeOnly,
     RgaOnly,
@@ -80,6 +86,7 @@ struct RknnStats {
     double total_ms = 0.0;
 };
 
+// RKNN 运行态：模型输入输出属性、零拷贝输入内存和模型尺寸都集中在这里。
 struct RknnRuntime {
     rknn_context ctx = 0;
     rknn_input_output_num io_num{};
@@ -95,6 +102,8 @@ struct RknnRuntime {
     bool input_mem_ready = false;
 };
 
+// RGA 运行态和统计：负责把 MPP 解码出的 NV12 帧缩放/转色到 RGB/BGR。
+// output_fd >= 0 时优先走 fd 路径，否则使用虚拟地址；letterbox 用于保持模型输入比例。
 struct RgaStats {
     uint64_t frames = 0;
     uint64_t errors = 0;
@@ -128,6 +137,7 @@ struct RgaStats {
     RgaStats &operator=(const RgaStats &) = delete;
 };
 
+// 解码链路统计：记录包、帧、错误、丢帧和周期性日志所需的时间基准。
 struct DecodeStats {
     uint64_t frames = 0;
     uint64_t packets = 0;
@@ -145,6 +155,7 @@ struct DecodeStats {
     uint64_t last_rga_frames = 0;
 };
 
+// 异步推理只保留最新一帧：推理来不及时主动丢弃旧帧，避免延迟持续累积。
 struct AsyncRknnWorker {
     std::mutex mutex;
     std::condition_variable cv;
@@ -226,6 +237,7 @@ float box_iou(const cv::Rect2f &a, const cv::Rect2f &b) {
     return union_area <= 0.0f ? 0.0f : inter_area / union_area;
 }
 
+// YOLO11 DFL 解码：把每条边的离散分布还原成连续距离。
 void compute_dfl(const float *tensor, int dfl_len, float *box) {
     for (int b = 0; b < 4; ++b) {
         float exp_sum = 0.0f;
@@ -245,6 +257,7 @@ void compute_dfl(const float *tensor, int dfl_len, float *box) {
     }
 }
 
+// RKNN 原始输出中的候选框，坐标仍处在模型输入尺寸内。
 struct RawDetection {
     cv::Rect2f box;
     float score = 0.0f;
@@ -255,6 +268,7 @@ int tensor_dim(const rknn_tensor_attr &attr, uint32_t index, int fallback = 1) {
     return index < attr.n_dims ? static_cast<int>(attr.dims[index]) : fallback;
 }
 
+// 解析量化模型的单个 YOLO 输出分支：类别分数和 box 分布都需要按 zp/scale 反量化。
 void process_yolo_branch_i8(const int8_t *box_tensor,
                             const rknn_tensor_attr &box_attr,
                             const int8_t *score_tensor,
@@ -305,6 +319,7 @@ void process_yolo_branch_i8(const int8_t *box_tensor,
     }
 }
 
+// 解析浮点模型的单个 YOLO 输出分支，输出候选框统一交给 NMS 阶段筛选。
 void process_yolo_branch_fp32(const float *box_tensor,
                               const float *score_tensor,
                               const float *score_sum_tensor,
@@ -349,6 +364,7 @@ void process_yolo_branch_fp32(const float *box_tensor,
     }
 }
 
+// YOLO11 后处理入口：三尺度分支解析 -> 置信度排序 -> 同类 NMS -> 从 letterbox 坐标映射回原图。
 std::vector<DetectBox> post_process_yolo11(const RknnRuntime &runtime,
                                            const std::vector<rknn_output> &outputs,
                                            const RgaStats &rga_stats,
@@ -458,6 +474,7 @@ std::vector<uint8_t> read_binary_file(const std::string &path) {
     return data;
 }
 
+// 初始化 RKNN 上下文，并缓存输入输出属性，后续 RGA 和后处理都依赖这些尺寸/量化信息。
 bool init_rknn(const std::string &model_path, RknnRuntime &runtime) {
     std::vector<uint8_t> model = read_binary_file(model_path);
     if (model.empty()) {
@@ -547,6 +564,7 @@ bool init_rknn(const std::string &model_path, RknnRuntime &runtime) {
     return true;
 }
 
+// 创建普通 CPU 输出缓冲，用于 RGA-only 或显示链路读取 BGR 图像。
 bool init_rga_cpu_output(RgaStats &rga_stats) {
     rga_stats.rga_output_format = RK_FORMAT_BGR_888;
     rga_stats.rgb_size = static_cast<size_t>(rga_stats.output_width) * rga_stats.output_height * 3;
@@ -580,6 +598,7 @@ bool init_display_output(RgaStats &rga_stats, int width, int height) {
     return rga_stats.rgb != nullptr;
 }
 
+// 把 RKNN 输入内存暴露给 RGA 作为输出目标，减少一次 CPU 侧拷贝。
 bool bind_rga_output_to_rknn_input(RknnRuntime &runtime, RgaStats &rga_stats) {
     if (!runtime.ready)
         return false;
@@ -616,6 +635,7 @@ bool bind_rga_output_to_rknn_input(RknnRuntime &runtime, RgaStats &rga_stats) {
     return true;
 }
 
+// 对 RGA 已写好的 RGB 输入执行 RKNN 推理，并把输出转成原图坐标检测框。
 bool run_rknn_on_rgb(RknnRuntime &runtime,
                      RgaStats &rga_stats,
                      RknnStats &rknn_stats,
@@ -654,6 +674,7 @@ bool run_rknn_on_rgb(RknnRuntime &runtime,
     return true;
 }
 
+// 计算缩放区域：推理链路默认 letterbox，显示链路可直接拉伸到原尺寸。
 bool update_letterbox_region(RgaStats &rga_stats, int width, int height) {
     if (!rga_stats.letterbox) {
         rga_stats.letterbox_x = 0;
@@ -687,6 +708,7 @@ void fill_letterbox_background(RgaStats &rga_stats) {
     std::memset(rga_stats.rgb, 114, rga_stats.rgb_size);
 }
 
+// 单帧 RGA 处理：MPP 输出 NV12，RGA 负责缩放、转 RGB/BGR，并尽量优先使用 fd 输入。
 bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
     if (mpp_frame_get_fmt(frame) != MPP_FMT_YUV420SP)
         return false;
@@ -798,6 +820,7 @@ bool run_rga_on_frame(MppFrame frame, RgaStats &rga_stats) {
     return true;
 }
 
+// 显示链路：叠加最新检测框、性能信息，并处理窗口退出按键。
 void show_frame(DisplayState &display, const RgaStats &rga_disp_stats, const DecodeStats &stats) {
     if (!display.enabled || !rga_disp_stats.rgb)
         return;
@@ -848,6 +871,7 @@ void show_frame(DisplayState &display, const RgaStats &rga_disp_stats, const Dec
         g_running = false;
 }
 
+// 异步 RKNN 工作线程：主线程负责解码取帧，后台线程负责 RGA + RKNN，整体以低延迟为优先。
 void start_async_worker(AsyncRknnWorker &worker,
                         RgaStats &rga_stats,
                         RknnRuntime &rknn_runtime,
@@ -950,6 +974,7 @@ void log_stats(DecodeStats &stats, const RgaStats &rga_stats, const RknnStats &r
     stats.last_rga_frames = rga_stats.frames;
 }
 
+// 从 MPP 解码器取出已完成帧，并根据运行模式分发到 RGA、RKNN、显示或异步线程。
 void drain_frames(MppCtx ctx,
                   MppApi *mpi,
                   DecodeStats &stats,
@@ -1051,6 +1076,7 @@ void drain_frames(MppCtx ctx,
     }
 }
 
+// appsink 拉到的是 H264 码流数据，这里复制成 MPP packet 后送入硬解码器。
 bool send_sample_to_mpp(GstSample *sample,
                         MppCtx ctx,
                         MppApi *mpi,
@@ -1105,6 +1131,7 @@ bool send_sample_to_mpp(GstSample *sample,
     return ok;
 }
 
+// GStreamer 管线只负责 RTSP 拉流和 H264 depay/parse，真正解码交给 Rockchip MPP。
 std::string build_pipeline(const std::string &url) {
     return "rtspsrc location=\"" + url +
            "\" protocols=tcp latency=100 name=src "
@@ -1129,6 +1156,7 @@ int main(int argc, char **argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
+    // 命令行格式：程序 [rtsp_url] [run_seconds] [model_path] [--show] [--decode-only|--rga-only|--sync|--async]
     std::string url = "rtsp://admin:admin@192.168.1.14/live/chn=0";
     int run_seconds = 20;
     std::string model_path = kDefaultModelPath;
@@ -1256,6 +1284,7 @@ int main(int argc, char **argv) {
     gst_element_set_state(pipeline, GST_STATE_PLAYING);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(run_seconds);
 
+    // 主循环：按超时时间从 appsink 取样本，送 MPP 后尽快排空可用解码帧。
     while (g_running && std::chrono::steady_clock::now() < deadline) {
         GstSample *sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), GST_SECOND);
         if (!sample) {
