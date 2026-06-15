@@ -51,6 +51,10 @@ struct RknnStats {
     uint64_t frames = 0;
     uint64_t errors = 0;
     double total_ms = 0.0;
+    double run_ms = 0.0;
+    double outputs_get_ms = 0.0;
+    double postprocess_ms = 0.0;
+    double total_detect_ms = 0.0;
 };
 
 // RKNN 运行态：模型输入输出属性、零拷贝输入内存和模型尺寸都集中在这里。

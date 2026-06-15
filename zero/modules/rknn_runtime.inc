@@ -192,10 +192,14 @@ bool run_rknn_on_rgb(RknnRuntime &runtime,
     if (!runtime.ready || !runtime.input_mem_ready || !rga_stats.rgb)
         return false;
 
-    auto begin = std::chrono::steady_clock::now();
+    auto total_begin = std::chrono::steady_clock::now();
+
+    auto run_begin = std::chrono::steady_clock::now();
     int ret = rknn_run(runtime.ctx, nullptr);
+    auto run_end = std::chrono::steady_clock::now();
 
     std::vector<rknn_output> outputs(runtime.io_num.n_output);
+    auto get_begin = std::chrono::steady_clock::now();
     if (ret == RKNN_SUCC) {
         for (uint32_t i = 0; i < runtime.io_num.n_output; ++i) {
             outputs[i].index = i;
@@ -204,7 +208,7 @@ bool run_rknn_on_rgb(RknnRuntime &runtime,
         }
         ret = rknn_outputs_get(runtime.ctx, runtime.io_num.n_output, outputs.data(), nullptr);
     }
-    auto end = std::chrono::steady_clock::now();
+    auto get_end = std::chrono::steady_clock::now();
 
     if (ret != RKNN_SUCC) {
         rknn_stats.errors++;
@@ -212,11 +216,19 @@ bool run_rknn_on_rgb(RknnRuntime &runtime,
         return false;
     }
 
+    auto post_begin = std::chrono::steady_clock::now();
     if (detections)
         *detections = post_process_yolo11(runtime, outputs, rga_stats, src_width, src_height);
+    auto post_end = std::chrono::steady_clock::now();
 
     rknn_outputs_release(runtime.ctx, runtime.io_num.n_output, outputs.data());
+    auto total_end = std::chrono::steady_clock::now();
+
     rknn_stats.frames++;
-    rknn_stats.total_ms += std::chrono::duration<double, std::milli>(end - begin).count();
+    rknn_stats.run_ms += std::chrono::duration<double, std::milli>(run_end - run_begin).count();
+    rknn_stats.outputs_get_ms += std::chrono::duration<double, std::milli>(get_end - get_begin).count();
+    rknn_stats.postprocess_ms += std::chrono::duration<double, std::milli>(post_end - post_begin).count();
+    rknn_stats.total_detect_ms += std::chrono::duration<double, std::milli>(total_end - total_begin).count();
+    rknn_stats.total_ms += std::chrono::duration<double, std::milli>(get_end - run_begin).count();
     return true;
 }

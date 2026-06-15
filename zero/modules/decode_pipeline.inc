@@ -9,6 +9,10 @@ void log_stats(DecodeStats &stats, const RgaStats &rga_stats, const RknnStats &r
     double rga_fps = static_cast<double>(rga_stats.frames - stats.last_rga_frames) / log_delta;
     double rga_avg_ms = rga_stats.frames > 0 ? rga_stats.total_ms / static_cast<double>(rga_stats.frames) : 0.0;
     double rknn_avg_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
+    double rknn_run_avg_ms = rknn_stats.frames > 0 ? rknn_stats.run_ms / static_cast<double>(rknn_stats.frames) : 0.0;
+    double rknn_outputs_get_avg_ms = rknn_stats.frames > 0 ? rknn_stats.outputs_get_ms / static_cast<double>(rknn_stats.frames) : 0.0;
+    double postprocess_avg_ms = rknn_stats.frames > 0 ? rknn_stats.postprocess_ms / static_cast<double>(rknn_stats.frames) : 0.0;
+    double detect_total_avg_ms = rknn_stats.frames > 0 ? rknn_stats.total_detect_ms / static_cast<double>(rknn_stats.frames) : 0.0;
 
     std::cout << "[decode] time=" << total
               << "s fps=" << fps
@@ -28,6 +32,10 @@ void log_stats(DecodeStats &stats, const RgaStats &rga_stats, const RknnStats &r
               << " rga_virt_in=" << rga_stats.virtual_input_frames
               << " rknn_frames=" << rknn_stats.frames
               << " rknn_avg_ms=" << rknn_avg_ms
+              << " rknn_run_ms=" << rknn_run_avg_ms
+              << " rknn_outputs_get_ms=" << rknn_outputs_get_avg_ms
+              << " postprocess_ms=" << postprocess_avg_ms
+              << " detect_total_ms=" << detect_total_avg_ms
               << " async_drop=" << stats.async_drop
               << " err=" << stats.errors
               << " discard=" << stats.discard
