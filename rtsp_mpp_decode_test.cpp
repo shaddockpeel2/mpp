@@ -39,11 +39,11 @@ std::atomic<bool> g_running{true};
 
 // 默认 RKNN 模型和检测类别。当前后处理逻辑按 YOLO11 的 3 分支输出解析。
 const char *kDefaultModelPath = "/home/linaro/mpp/models/work_clothes/best_rk3568.rknn";
-const char *kClassLabels[] = {"work_clothes", "casual_clothes"};
+const char *kClassLabels[] = {"Hardhat", "NO-Hardhat", "Safety Vest", "NO-Safety Vest"};
 constexpr int kClassCount = static_cast<int>(sizeof(kClassLabels) / sizeof(kClassLabels[0]));
 constexpr int kMaxDetections = 128;
-constexpr float kBoxThreshold = 0.45f;
-constexpr float kNmsThreshold = 0.45f;
+constexpr float kBoxThreshold = 0.5f;
+constexpr float kNmsThreshold = 0.5f;
 
 // 单个检测框，坐标已经映射回原始视频帧。
 struct DetectBox {
@@ -531,8 +531,10 @@ bool init_rknn(const std::string &model_path, RknnRuntime &runtime) {
                        runtime.output_attrs[0].type == RKNN_TENSOR_INT8;
 
     std::cout << "[rknn] model=" << model_path
-              << " classes=0:" << kClassLabels[0] << ",1:" << kClassLabels[1]
-              << " inputs=" << runtime.io_num.n_input
+              << " classes=" << kClassCount << ":";
+    for (int i = 0; i < kClassCount; ++i)
+        std::cout << (i ? "," : "") << i << ":" << kClassLabels[i];
+    std::cout << " inputs=" << runtime.io_num.n_input
               << " outputs=" << runtime.io_num.n_output
               << " quant=" << (runtime.is_quant ? "int8" : "float")
               << " input_name=" << runtime.input_attr.name

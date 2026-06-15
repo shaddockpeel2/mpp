@@ -1,0 +1,18 @@
+cd /home/linaro/mpp/zero
+DISPLAY=:0
+  ./rtsp_mpp_decode_test \
+  --url 'rtsp://192.168.1.102:8554/live' \
+  --seconds 200 \
+  --model /home/linaro/mpp/models/yolov8/yolov8_rk3568.rknn \
+  --model-type yolo11 \
+  --labels-file /home/linaro/mpp/models/yolov8/labels.txt \
+  --box-threshold 0.5 \
+  --nms-threshold 0.5 \
+  --max-detections 128 \
+  --sync
+  --async 
+  --show
+
+DISPLAY=:0 ./rtsp_mpp_decode_test 'rtsp://192.168.1.102:8554/live' 600 /home/linaro/mpp/models/yolov8/yolov8_rk3568.rknn --async --show
+
+  ./rtsp_mpp_decode_test   --url 'rtsp://192.168.1.102:8554/live'   --seconds 200   --model /home/linaro/mpp/models/yolov8/yolov8_rk3568.rknn   --model-type yolo11   --labels-file /home/linaro/mpp/models/yolov8/labels.txt   --box-threshold 0.5   --nms-threshold 0.5   --max-detections 128   --sync --async --show

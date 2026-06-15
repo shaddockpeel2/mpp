@@ -15,6 +15,12 @@ RTSP
 
 核心目标是：在 RK3568 上保持视频解码链路稳定，同时异步执行 RKNN 推理，避免 AI 推理阻塞 RTSP 解码。
 
+## 使用方法
+
+```text
+DISPLAY=:0 ./rtsp_mpp_decode_test 'rtsp://admin:admin@192.168.1.14/live/chn=0' 600 /home/linaro/mpp/models/work_clothes/best_rk3568.rknn --async --show
+```
+
 ## 功能特性
 
 - 支持 RTSP H.264 视频流输入
