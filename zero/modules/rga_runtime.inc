@@ -26,10 +26,36 @@ bool update_letterbox_region(RgaStats &rga_stats, int width, int height) {
     return true;
 }
 
-void fill_letterbox_background(RgaStats &rga_stats) {
+bool fill_letterbox_background(RgaStats &rga_stats) {
     if (!rga_stats.letterbox || !rga_stats.rgb)
-        return;
+        return true;
+
+    rga_buffer_t dst{};
+    if (rga_stats.output_fd >= 0) {
+        dst = wrapbuffer_fd(rga_stats.output_fd,
+                            rga_stats.output_width,
+                            rga_stats.output_height,
+                            rga_stats.rga_output_format);
+    } else {
+        dst = wrapbuffer_virtualaddr(rga_stats.rgb,
+                                     rga_stats.output_width,
+                                     rga_stats.output_height,
+                                     rga_stats.rga_output_format);
+    }
+
+    im_rect rect{0, 0, rga_stats.output_width, rga_stats.output_height};
+    auto begin = std::chrono::steady_clock::now();
+    IM_STATUS status = imfill(dst, rect, 0x727272);
+    auto end = std::chrono::steady_clock::now();
+    if (status == IM_STATUS_SUCCESS) {
+        rga_stats.total_ms += std::chrono::duration<double, std::milli>(end - begin).count();
+        return true;
+    }
+
     std::memset(rga_stats.rgb, 114, rga_stats.rgb_size);
+    std::cerr << "[rga_warn] letterbox fill failed, fallback to cpu memset: "
+              << imStrError(status) << std::endl;
+    return false;
 }
 
 // 单帧 RGA 处理：MPP 输出 NV12，RGA 负责缩放、转 RGB/BGR，并尽量优先使用 fd 输入。
