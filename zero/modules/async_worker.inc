@@ -5,47 +5,55 @@ void start_async_worker(AsyncRknnWorker &worker,
                         RknnStats &rknn_stats) {
     worker.thread = std::thread([&]() {
         while (true) {
-            MppFrame frame = nullptr;
+            AsyncPendingFrame pending;
             {
                 std::unique_lock<std::mutex> lock(worker.mutex);
-                worker.cv.wait(lock, [&]() { return worker.stop || worker.pending != nullptr; });
-                if (worker.stop && !worker.pending)
+                worker.cv.wait(lock, [&]() { return worker.stop || worker.pending.frame != nullptr; });
+                if (worker.stop && !worker.pending.frame)
                     break;
-                frame = worker.pending;
-                worker.pending = nullptr;
+                pending = worker.pending;
+                worker.pending = {};
             }
 
-            if (frame) {
-                if (run_rga_on_frame(frame, rga_stats)) {
+            if (pending.frame) {
+                if (run_rga_on_frame(pending.frame, rga_stats)) {
                     std::vector<DetectBox> detections;
                     run_rknn_on_rgb(rknn_runtime,
                                     rga_stats,
                                     rknn_stats,
-                                    mpp_frame_get_width(frame),
-                                    mpp_frame_get_height(frame),
+                                    mpp_frame_get_width(pending.frame),
+                                    mpp_frame_get_height(pending.frame),
                                     &detections);
 
                     double rknn_ms = rknn_stats.frames > 0 ? rknn_stats.total_ms / static_cast<double>(rknn_stats.frames) : 0.0;
                     {
-                        std::lock_guard<std::mutex> res_lock(g_result_mutex);
-                        g_latest_result.boxes = std::move(detections);
-                        g_latest_result.rknn_ms = rknn_ms;
+                        std::lock_guard<std::mutex> res_lock(worker.mutex);
+                        worker.results.push(AsyncDetectResult{pending.frame_id, std::move(detections), rknn_ms});
                     }
                 }
-                mpp_frame_deinit(&frame);
+                mpp_frame_deinit(&pending.frame);
             }
         }
     });
 }
 
-void submit_async_frame(AsyncRknnWorker &worker, MppFrame frame) {
+void submit_async_frame(AsyncRknnWorker &worker, uint64_t frame_id, MppFrame frame) {
     std::lock_guard<std::mutex> lock(worker.mutex);
-    if (worker.pending) {
-        mpp_frame_deinit(&worker.pending);
+    if (worker.pending.frame) {
+        mpp_frame_deinit(&worker.pending.frame);
         worker.dropped++;
     }
-    worker.pending = frame;
+    worker.pending = AsyncPendingFrame{frame_id, frame};
     worker.cv.notify_one();
+}
+
+bool pop_async_result(AsyncRknnWorker &worker, AsyncDetectResult &result) {
+    std::lock_guard<std::mutex> lock(worker.mutex);
+    if (worker.results.empty())
+        return false;
+    result = std::move(worker.results.front());
+    worker.results.pop();
+    return true;
 }
 
 void stop_async_worker(AsyncRknnWorker &worker, DecodeStats &stats) {

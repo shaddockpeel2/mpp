@@ -12,7 +12,9 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
+#include <queue>
 #include <set>
 #include <string>
 #include <sstream>
@@ -186,6 +188,8 @@ int main(int argc, char **argv) {
     RknnStats rknn_stats;
     AsyncRknnWorker async_worker;
     AsyncRknnWorker *async_worker_ptr = nullptr;
+    DisplayBufferPool display_pool;
+    DisplayBufferPool *display_pool_ptr = nullptr;
 
     if (needs_rknn(options.mode)) {
         rga_stats.letterbox = true;
@@ -220,6 +224,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         rga_disp_stats_ptr = &rga_disp_stats;
+        display_pool_ptr = &display_pool;
     }
 
     std::cout << "[start] url=" << url << " codec=H264 run_seconds=" << run_seconds
@@ -267,11 +272,11 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        send_sample_to_mpp(sample, ctx, mpi, stats, rga_stats, rga_disp_stats_ptr, rknn_runtime, rknn_stats, display, options, async_worker_ptr);
+        send_sample_to_mpp(sample, ctx, mpi, stats, rga_stats, rga_disp_stats_ptr, rknn_runtime, rknn_stats, display, options, async_worker_ptr, display_pool_ptr);
         gst_sample_unref(sample);
     }
 
-    drain_frames(ctx, mpi, stats, rga_stats, rga_disp_stats_ptr, rknn_runtime, rknn_stats, display, options, async_worker_ptr, true);
+    drain_frames(ctx, mpi, stats, rga_stats, rga_disp_stats_ptr, rknn_runtime, rknn_stats, display, options, async_worker_ptr, display_pool_ptr, true);
 
     if (async_worker_ptr)
         stop_async_worker(*async_worker_ptr, stats);

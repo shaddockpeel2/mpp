@@ -19,6 +19,13 @@ struct DetectBox {
     float score = 0.0f;
 };
 
+// 用于异步显示对齐的单帧检测结果。
+struct AsyncDetectResult {
+    uint64_t frame_id = 0;
+    std::vector<DetectBox> boxes;
+    double rknn_ms = 0.0;
+};
+
 // 用于显示线程读取的最新检测结果。
 struct DetectResult {
     std::vector<DetectBox> boxes;
@@ -127,11 +134,29 @@ struct DecodeStats {
 };
 
 // 异步推理只保留最新一帧：推理来不及时主动丢弃旧帧，避免延迟持续累积。
+struct AsyncPendingFrame {
+    uint64_t frame_id = 0;
+    MppFrame frame = nullptr;
+};
+
 struct AsyncRknnWorker {
     std::mutex mutex;
     std::condition_variable cv;
     std::thread thread;
-    MppFrame pending = nullptr;
+    AsyncPendingFrame pending;
+    std::queue<AsyncDetectResult> results;
     bool stop = false;
     uint64_t dropped = 0;
+};
+
+struct DisplayFrameBuffer {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> bgr;
+};
+
+struct DisplayBufferPool {
+    uint64_t next_frame_id = 1;
+    size_t max_frames = 8;
+    std::map<uint64_t, DisplayFrameBuffer> frames;
 };

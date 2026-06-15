@@ -48,6 +48,51 @@ void log_stats(DecodeStats &stats, const RgaStats &rga_stats, const RknnStats &r
     stats.last_rga_frames = rga_stats.frames;
 }
 
+void store_display_frame(DisplayBufferPool &pool, uint64_t frame_id, const RgaStats &rga_disp_stats) {
+    if (!rga_disp_stats.rgb || rga_disp_stats.output_width <= 0 || rga_disp_stats.output_height <= 0)
+        return;
+
+    DisplayFrameBuffer frame;
+    frame.width = rga_disp_stats.output_width;
+    frame.height = rga_disp_stats.output_height;
+    size_t size = static_cast<size_t>(frame.width) * frame.height * 3;
+    frame.bgr.assign(rga_disp_stats.rgb, rga_disp_stats.rgb + size);
+    pool.frames[frame_id] = std::move(frame);
+
+    while (pool.frames.size() > pool.max_frames)
+        pool.frames.erase(pool.frames.begin());
+}
+
+void consume_async_display_results(AsyncRknnWorker *async_worker,
+                                   DisplayBufferPool *display_pool,
+                                   DisplayState &display,
+                                   const DecodeStats &stats) {
+    if (!async_worker)
+        return;
+
+    AsyncDetectResult result;
+    while (pop_async_result(*async_worker, result)) {
+        {
+            std::lock_guard<std::mutex> res_lock(g_result_mutex);
+            g_latest_result.boxes = result.boxes;
+            g_latest_result.rknn_ms = result.rknn_ms;
+        }
+
+        if (display_pool) {
+            auto frame_it = display_pool->frames.find(result.frame_id);
+            if (frame_it != display_pool->frames.end())
+                show_aligned_frame(display, frame_it->second, result.boxes, result.rknn_ms, stats);
+
+            for (auto it = display_pool->frames.begin(); it != display_pool->frames.end();) {
+                if (it->first <= result.frame_id)
+                    it = display_pool->frames.erase(it);
+                else
+                    ++it;
+            }
+        }
+    }
+}
+
 // 从 MPP 解码器取出已完成帧，并根据运行模式分发到 RGA、RKNN、显示或异步线程。
 void drain_frames(MppCtx ctx,
                   MppApi *mpi,
@@ -59,8 +104,11 @@ void drain_frames(MppCtx ctx,
                   DisplayState &display,
                   const RunOptions &options,
                   AsyncRknnWorker *async_worker,
+                  DisplayBufferPool *display_pool,
                   bool final_drain = false) {
     int idle_rounds = 0;
+
+    consume_async_display_results(async_worker, display_pool, display, stats);
 
     while (g_running || final_drain) {
         MppFrame frame = nullptr;
@@ -112,9 +160,10 @@ void drain_frames(MppCtx ctx,
                 if (options.mode == RunMode::DecodeOnly) {
                     mpp_frame_deinit(&frame);
                 } else if (options.mode == RunMode::AsyncRknn && async_worker) {
-                    if (display.enabled && rga_disp_stats && run_rga_on_frame(frame, *rga_disp_stats))
-                        show_frame(display, *rga_disp_stats, stats);
-                    submit_async_frame(*async_worker, frame);
+                    uint64_t frame_id = display_pool ? display_pool->next_frame_id++ : stats.frames;
+                    if (display.enabled && rga_disp_stats && display_pool && run_rga_on_frame(frame, *rga_disp_stats))
+                        store_display_frame(*display_pool, frame_id, *rga_disp_stats);
+                    submit_async_frame(*async_worker, frame_id, frame);
                     frame = nullptr;
                     stats.async_drop = async_worker->dropped;
                 } else {
@@ -148,6 +197,8 @@ void drain_frames(MppCtx ctx,
         if (!final_drain)
             break;
     }
+
+    consume_async_display_results(async_worker, display_pool, display, stats);
 }
 
 // appsink 拉到的是 H264 码流数据，这里复制成 MPP packet 后送入硬解码器。
@@ -161,7 +212,8 @@ bool send_sample_to_mpp(GstSample *sample,
                         RknnStats &rknn_stats,
                         DisplayState &display,
                         const RunOptions &options,
-                        AsyncRknnWorker *async_worker) {
+                        AsyncRknnWorker *async_worker,
+                        DisplayBufferPool *display_pool) {
     GstBuffer *buffer = gst_sample_get_buffer(sample);
     if (!buffer)
         return false;
@@ -191,7 +243,7 @@ bool send_sample_to_mpp(GstSample *sample,
             stats.packets++;
             break;
         }
-        drain_frames(ctx, mpi, stats, rga_stats, rga_disp_stats, rknn_runtime, rknn_stats, display, options, async_worker);
+        drain_frames(ctx, mpi, stats, rga_stats, rga_disp_stats, rknn_runtime, rknn_stats, display, options, async_worker, display_pool);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
@@ -201,7 +253,7 @@ bool send_sample_to_mpp(GstSample *sample,
     if (!ok)
         stats.errors++;
 
-    drain_frames(ctx, mpi, stats, rga_stats, rga_disp_stats, rknn_runtime, rknn_stats, display, options, async_worker);
+    drain_frames(ctx, mpi, stats, rga_stats, rga_disp_stats, rknn_runtime, rknn_stats, display, options, async_worker, display_pool);
     return ok;
 }
 
